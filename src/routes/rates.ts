@@ -10,24 +10,7 @@ export const ratesRoutes = new Hono<AppEnv>()
 // Get all rates with bank and type names
 ratesRoutes.get('/api/rates', async (c) => {
   try {
-    // Support explicit tenant filter for public calculator endpoints
-    const tenantIdFromQueryRaw = c.req.query('tenant_id')
-    const tenantIdFromQuery = tenantIdFromQueryRaw ? parseInt(tenantIdFromQueryRaw, 10) : null
-
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
-
-    if (tenantIdFromQuery !== null && !Number.isNaN(tenantIdFromQuery)) {
-      tenant_id = tenantIdFromQuery
-    }
+    const { tenantId: tenant_id } = await getUserInfo(c)
 
     // Build query with tenant_id filter
     let query = `
@@ -59,16 +42,10 @@ ratesRoutes.get('/api/rates', async (c) => {
 // Add rate
 ratesRoutes.post('/api/rates', async (c) => {
   try {
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    let tenant_id = session.tenantId
 
     const contentType = c.req.header('Content-Type') || ''
     let data: any = {}
@@ -117,15 +94,10 @@ ratesRoutes.put('/api/rates/:id', async (c) => {
     const id = c.req.param('id')
     const data = await c.req.json()
 
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
 
     const notes = data.notes != null && String(data.notes).trim() ? String(data.notes).trim() : null
     // Add tenant_id check for security
@@ -162,15 +134,10 @@ ratesRoutes.delete('/api/rates/:id', async (c) => {
   try {
     const id = c.req.param('id')
 
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
 
     // Add tenant_id check for security
     let query = 'DELETE FROM bank_financing_rates WHERE id = ?'

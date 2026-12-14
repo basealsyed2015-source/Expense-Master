@@ -5,6 +5,7 @@
  * are consumed by essentially every authenticated handler in the app.
  */
 import { normalizeRoleId } from '../notification-access.ts'
+import { isAccountantRole } from '../accounting-access.ts'
 import { EMPTY_USER_INFO, authDebugEnabled, type UserInfo } from '../perf-helpers.ts'
 
 export function readAuthTokenFromCookieHeader(cookieHeader: string | undefined): string {
@@ -15,27 +16,21 @@ export function readAuthTokenFromCookieHeader(cookieHeader: string | undefined):
   return authCookie.startsWith('authToken=') ? authCookie.slice('authToken='.length) : ''
 }
 
-export function normalizeAuthToken(rawToken: string): string | null {
-  const trimmed = rawToken.trim()
-  if (!trimmed) {
-    return null
-  }
+export async function tokenDigest(token: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
+  return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+}
 
-  let decodedToken = trimmed
-  try {
-    decodedToken = decodeURIComponent(trimmed)
-  } catch {
-    // If the token isn't URI-encoded, use it as-is.
-  }
-
-  const base64 = decodedToken.replace(/-/g, '+').replace(/_/g, '/')
-  const remainder = base64.length % 4
-  if (remainder === 1) {
-    return null
-  }
-
-  const padding = remainder === 0 ? '' : '='.repeat(4 - remainder)
-  return base64 + padding
+export async function issueSession(db: D1Database, userId: number): Promise<string> {
+  const token = crypto.randomUUID()
+  await db.batch([
+    db.prepare('UPDATE users SET last_login = ? WHERE id = ?').bind(new Date().toISOString(), userId),
+    db.prepare(`
+      INSERT INTO auth_sessions (user_id, digest, expires_at) VALUES (?, ?, unixepoch() + 604800)
+      ON CONFLICT(user_id) DO UPDATE SET digest = excluded.digest, expires_at = excluded.expires_at
+    `).bind(userId, await tokenDigest(token)),
+  ])
+  return token
 }
 
 export function parseOptionalInt(value?: string): number | null {
@@ -44,18 +39,6 @@ export function parseOptionalInt(value?: string): number | null {
   }
   const parsed = Number.parseInt(value, 10)
   return Number.isNaN(parsed) ? null : parsed
-}
-
-export function parseLoginTimestampToMs(value?: string | null): number | null {
-  if (!value) {
-    return null
-  }
-  // SQLite timestamps are commonly stored as "YYYY-MM-DD HH:MM:SS[.SSS]".
-  // Normalize to ISO-8601 UTC to compare against token issue time.
-  const normalized = value.includes('T') ? value : value.replace(' ', 'T')
-  const withTimezone = /Z$|[+-]\d\d:\d\d$/.test(normalized) ? normalized : `${normalized}Z`
-  const ms = Date.parse(withTimezone)
-  return Number.isNaN(ms) ? null : ms
 }
 
 export function cacheUserInfo(c: any, info: UserInfo): UserInfo {
@@ -69,44 +52,20 @@ export function cacheUserInfo(c: any, info: UserInfo): UserInfo {
 
 export async function resolveUserInfoFromAuthToken(
   c: any,
-  rawToken: string,
-  log: (...args: unknown[]) => void
+  rawToken: string
 ): Promise<UserInfo | null> {
-  const normalizedToken = normalizeAuthToken(rawToken)
-  if (!normalizedToken) return null
-
-  const decoded = atob(normalizedToken)
-  const parts = decoded.split(':')
-  const userId = parseOptionalInt(parts[0])
-  if (!userId) return null
-
-  const tenantIdFromToken = parseOptionalInt(parts[1])
-  const tokenRoleId = normalizeRoleId(parseOptionalInt(parts[2]))
-  const tokenIssuedAtMs = parseOptionalInt(parts[3])
-  if (!tokenIssuedAtMs) return null
-  log('🔍 [getUserInfo] Parsed:', { userId, tenantIdFromToken, tokenRoleId, tokenIssuedAtMs })
-
-  if (!c.env?.DB) {
-    console.error('❌ [getUserInfo] DB binding not available')
-    return { ...EMPTY_USER_INFO, tokenRoleId: tokenRoleId ?? null }
-  }
-
+  if (!/^[a-f0-9-]{36}$/.test(rawToken)) return null
   const user = await c.env.DB.prepare(`
-    SELECT id, tenant_id, role_id, last_login, assigned_bank_id FROM users WHERE id = ?
-  `).bind(userId).first()
+    SELECT u.id, u.tenant_id, u.role_id, u.assigned_bank_id
+    FROM auth_sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.digest = ? AND s.expires_at > unixepoch() AND u.is_active = 1
+  `).bind(await tokenDigest(rawToken)).first()
+  if (!user) return null
 
-  if (!user) return { ...EMPTY_USER_INFO, tokenRoleId }
-
-  const userLastLoginMs = parseLoginTimestampToMs((user as { last_login?: string | null }).last_login ?? null)
-  if (userLastLoginMs && tokenIssuedAtMs < userLastLoginMs) {
-    log('❌ [getUserInfo] Token invalidated by a newer login', {
-      tokenIssuedAtMs,
-      userLastLoginMs,
-    })
-    return null
-  }
-
-  const normalizedRoleId = normalizeRoleId(user.role_id)
+  // Accountants act as company admins everywhere; only the accounting module looks at isAccountant.
+  const isAccountant = isAccountantRole(user.role_id)
+  const normalizedRoleId = isAccountant ? 2 : normalizeRoleId(user.role_id)
+  const tokenRoleId = normalizedRoleId
   const assignedBankFromRow = (user as { assigned_bank_id?: number | null }).assigned_bank_id
   const assignedBankId =
     assignedBankFromRow != null && !Number.isNaN(Number(assignedBankFromRow))
@@ -125,7 +84,7 @@ export async function resolveUserInfoFromAuthToken(
   }
 
   const dbTenantId = (user as { tenant_id?: number | null }).tenant_id
-  let tenantIdResolved: number | null = dbTenantId != null ? dbTenantId : tenantIdFromToken
+  let tenantIdResolved: number | null = dbTenantId ?? null
 
   if (
     tenantIdResolved == null &&
@@ -149,6 +108,7 @@ export async function resolveUserInfoFromAuthToken(
     userId: user.id,
     tenantId: tenantIdResolved,
     roleId: normalizedRoleId,
+    isAccountant,
     tokenRoleId,
     assignedBankId: normalizedRoleId === 5 || normalizedRoleId === 6 ? assignedBankId : null,
   }
@@ -192,7 +152,7 @@ export async function getUserInfo(c: any): Promise<UserInfo> {
     }
 
     for (const rawToken of tokenCandidates) {
-      const resolved = await resolveUserInfoFromAuthToken(c, rawToken, log)
+      const resolved = await resolveUserInfoFromAuthToken(c, rawToken)
       if (resolved?.userId) return cacheUserInfo(c, resolved)
     }
 

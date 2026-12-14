@@ -96,7 +96,7 @@ async function resolveContractAdminUserIds(
   // Include legacy role ids 11/12 (normalizeRoleId maps them to 1/2).
   const rows = await db
     .prepare(
-      `SELECT id FROM users WHERE tenant_id = ? AND role_id IN (1, 2, 11, 12) AND is_active = 1`
+      `SELECT id FROM users WHERE tenant_id = ? AND role_id IN (1, 2, 8, 11, 12) AND is_active = 1`
     )
     .bind(tenantId)
     .all<{ id: number }>()

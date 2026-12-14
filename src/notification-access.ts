@@ -68,6 +68,24 @@ export function canAccessMarketingModule(roleId: unknown): boolean {
   return r === 1 || r === 2 || r === 3
 }
 
+/** Role 7 (ads clerk): may only use the manual follow-up form (/admin/follow-ups/add) and its two APIs. */
+export const ADS_CLERK_ROLE_ID = 7
+
+export function isAdsClerkRole(roleId: unknown): boolean {
+  return normalizeRoleId(roleId) === ADS_CLERK_ROLE_ID
+}
+
+/** Roles that may open the manual follow-up form and POST /api/follow-ups/manual. */
+export function canUseFollowupAddForm(roleId: unknown): boolean {
+  return canAccessMarketingModule(roleId) || isAdsClerkRole(roleId)
+}
+
+/** Only super admin, company admin and role 3 may change a customer's phone; lower roles see it read-only. */
+export function canEditCustomerPhone(roleId: unknown): boolean {
+  const r = normalizeRoleId(roleId)
+  return r === 1 || r === 2 || r === 3
+}
+
 export type UserInfo = {
   userId: number | null
   tenantId: number | null

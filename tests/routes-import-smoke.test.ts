@@ -29,13 +29,14 @@ describe('routes/auth.ts', () => {
     assert.equal(typeof (authRoutes as { fetch?: unknown }).fetch, 'function')
   })
 
-  it('registers exactly the 5 auth endpoints', () => {
+  it('registers exactly the 6 auth endpoints', () => {
     const paths = extractRoutePaths(authRoutes)
     assert.deepEqual(paths, [
       'POST /api/auth/forgot-password',
       'POST /api/auth/login',
       'POST /api/auth/logout',
       'POST /api/auth/reset-password',
+      'POST /api/auth/verify-otp',
       'POST /api/auth/verify-reset-code',
     ])
   })

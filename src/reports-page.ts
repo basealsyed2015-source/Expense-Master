@@ -220,6 +220,21 @@ export const reportsPage = `<!DOCTYPE html>
                 </div>
             </div>
 
+            <!-- Sources Report (ads + customers by source; super admin and company admin) -->
+            <div id="sourcesReportCard" class="bg-white rounded-xl shadow-lg overflow-hidden hover:shadow-2xl transition-all transform hover:scale-105">
+                <div class="bg-gradient-to-r from-orange-500 to-rose-600 text-white p-6">
+                    <i class="fas fa-diagram-project text-3xl mb-2"></i>
+                    <h3 class="text-xl font-bold">تقرير المصادر</h3>
+                    <p class="text-sm text-orange-100 mt-2">الإعلانات والعملاء مجمّعون حسب المصدر نفسه</p>
+                </div>
+                <div class="p-6">
+                    <a href="/admin/reports/sources" id="sourcesReportLink" class="w-full bg-orange-600 hover:bg-orange-700 text-white px-4 py-3 rounded-lg font-bold transition-all block text-center">
+                        <i class="fas fa-file-alt ml-2"></i>
+                        عرض التقرير
+                    </a>
+                </div>
+            </div>
+
             <!-- Contracts Report -->
             <div class="bg-white rounded-xl shadow-lg overflow-hidden hover:shadow-2xl transition-all transform hover:scale-105">
                 <div class="bg-gradient-to-r from-blue-500 to-blue-600 text-white p-6">
@@ -336,6 +351,11 @@ export const reportsPage = `<!DOCTYPE html>
             const followupCard = document.getElementById('requestsFollowupReport');
             if (followupCard && !canAccessRequestsFollowup(roleId)) {
                 followupCard.style.display = 'none';
+            }
+            const sourcesCard = document.getElementById('sourcesReportCard');
+            const sourcesRole = normalizeReportRoleId(roleId);
+            if (sourcesCard && sourcesRole !== 1 && sourcesRole !== 2) {
+                sourcesCard.style.display = 'none';
             }
             const staffActiveCard = document.getElementById('staffActiveTimeReportCard');
             if (staffActiveCard && !canAccessStaffActiveTimeReport(roleId)) {

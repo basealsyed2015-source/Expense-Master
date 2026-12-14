@@ -58,6 +58,10 @@ import {
   spreadsheetMLAttachmentResponse,
 } from './csv-export'
 import { generateCustomerWorkflowPage, generateWorkflowTimelinePage } from './workflow-page'
+import { renderFollowupAddPage } from './follow-up-add-page'
+import { renderSourceReportPage, renderSourceDetailPage } from './source-report-page'
+import { accountingRoutes } from './routes/accounting'
+import { isAccountantRole, accountantUserWriteError, canManageAccountants, isAccountingPath } from './accounting-access'
 import { distributeCustomersToEmployees, distributeCustomersToBankAgents } from './csv-import-assign'
 import { allocateTenantUserNumber, allocateTenantCustomerNumber } from './tenant-local-numbers'
 import {
@@ -70,6 +74,9 @@ import {
   canCreateFinancingRequest,
   canAccessMyFollowupTasksPage,
   canAccessMarketingModule,
+  canUseFollowupAddForm,
+  isAdsClerkRole,
+  canEditCustomerPhone,
   resolveWorkflowCrossPartyNotifyTargetUserIds,
   insertWorkflowCrossPartyAlarms,
   insertTaskPassNotification,
@@ -168,11 +175,7 @@ import { clientIp, isIpAllowed, isValidIpOrCidr } from './shared/login-ip.ts'
 import {
   cacheUserInfo,
   getUserInfo,
-  normalizeAuthToken,
-  parseLoginTimestampToMs,
   parseOptionalInt,
-  readAuthTokenFromCookieHeader,
-  resolveUserInfoFromAuthToken,
 } from './shared/auth-user.ts'
 import { authRoutes } from './routes/auth.ts'
 import { ratesRoutes } from './routes/rates.ts'
@@ -1141,6 +1144,34 @@ const CUSTOMER_PRODUCT_TYPE_OPTIONS = [
   'إعادة تمويل',
 ] as const
 
+/** Loose text key for matching imported values to dropdown options (spaces, alef/taa/yaa variants, diacritics, case). */
+function dropdownMatchKey(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[ً-ٟ]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+}
+
+/** Returns the canonical option label when `raw` matches one, otherwise null (value is ignored). */
+function matchDropdownOption(raw: unknown, options: readonly string[]): string | null {
+  const key = dropdownMatchKey(raw)
+  if (!key) return null
+  return options.find((o) => dropdownMatchKey(o) === key) ?? null
+}
+
+/** CSV job type (English value or Arabic label) → form value; null when it isn't one of the options. */
+function matchCustomerJobTypeOption(raw: unknown): 'civilian' | 'military' | 'retired' | null {
+  const key = dropdownMatchKey(raw)
+  if (key === 'civilian' || key === dropdownMatchKey('مدني')) return 'civilian'
+  if (key === 'military' || key === dropdownMatchKey('عسكري')) return 'military'
+  if (key === 'retired' || key === dropdownMatchKey('متقاعد')) return 'retired'
+  return null
+}
+
 function normalizeCustomerJobType(raw: unknown): 'civilian' | 'military' | 'retired' {
   const v = String(raw ?? '').trim()
   if (v === 'military' || v === 'retired') return v
@@ -1461,6 +1492,221 @@ function resolveContactFollowupSourceLabel(
   const path = String(affiliatePathSegment ?? '').trim()
   if (!path) return CONTACT_COMPANY_LINK_SOURCE_LABEL
   return ''
+}
+
+/** Customer-form fields a follow-up CSV import may carry (saved in custom_fields_data.customer_prefill). */
+const FOLLOWUP_CSV_PREFILL_KEYS = [
+  'email', 'national_id', 'city', 'employer_name', 'job_title',
+  'basic_salary', 'monthly_salary', 'property_owner', 'real_estate_office',
+] as const
+
+/**
+ * Ad fields with no customers column. Saved on the ad in custom_fields_data.extra_fields and copied to
+ * customers.extra_fields_json when the ad is converted. All optional.
+ */
+const FOLLOWUP_EXTRA_FIELDS: { key: string; label: string; max: number }[] = [
+  { key: 'support_status', label: 'مدعوم / غير مدعوم', max: 50 },
+  { key: 'support_installment', label: 'قسط الدعم', max: 50 },
+  { key: 'property_price', label: 'سعر العقار', max: 50 },
+  { key: 'early_settlement_real_estate', label: 'سداد مبكر عقاري', max: 100 },
+  { key: 'early_settlement_personal', label: 'سداد مبكر شخصي', max: 100 },
+  { key: 'military_support', label: 'الدعم العسكري', max: 200 },
+  { key: 'client_requirements', label: 'متطلبات العميل', max: 2000 },
+  { key: 'employee_report', label: 'تقرير الموظفة', max: 2000 },
+  { key: 'client_category', label: 'فئة العميل', max: 100 },
+  { key: 'potential_transaction_type', label: 'نوع المعاملة المحتملة', max: 200 },
+]
+
+/** Ad obligation amounts (monthly). Converted to customer_obligations rows; `label` is the obligation type name. */
+const FOLLOWUP_OBLIGATION_FIELDS: { key: string; label: string }[] = [
+  { key: 'company_commitment', label: 'التزام شركة' },
+  { key: 'car', label: 'سيارة' },
+  { key: 'stoppage', label: 'ايقاف' },
+  { key: 'personal_installment', label: 'قسط شخصي' },
+  { key: 'real_estate_installment', label: 'قسط عقاري' },
+  { key: 'visa', label: 'فيزا' },
+]
+
+/**
+ * Client-side helpers that render an ad's saved customer data (custom_fields_data) as label/value pairs.
+ * Shared by the admin ads page and the employee tasks page. Needs a page-level escapeHtml().
+ */
+const FOLLOWUP_DETAILS_CLIENT_SCRIPT = `
+const FU_DETAIL_LABELS = ${JSON.stringify({
+  prefill: {
+    date_of_birth: 'تاريخ الميلاد', work_start_date: 'تاريخ التعيين', job_type: 'مدني / عسكري',
+    job_title: 'الوظيفة', military_rank: 'الرتبة', employer_name: 'جهة العمل', basic_salary: 'الراتب الأساسي',
+    monthly_salary: 'الراتب الصافي', product_type: 'نوع المنتج', property_type: 'نوع العقار',
+    property_owner: 'رقم مالك العقار', real_estate_office: 'رقم المكتب العقاري', city: 'المدينة',
+    email: 'البريد الإلكتروني', national_id: 'الرقم الوطني',
+  },
+  extra: Object.fromEntries(FOLLOWUP_EXTRA_FIELDS.map((f) => [f.key, f.label])),
+  longKeys: ['client_requirements', 'employee_report'],
+  obligations: FOLLOWUP_OBLIGATION_FIELDS.map((f) => ({ key: f.key, label: f.label })),
+})};
+const FU_JOB_TYPES = { civilian: 'مدني', military: 'عسكري', retired: 'متقاعد' };
+
+function followupDetailEntries(row) {
+  let cfd = null;
+  try { cfd = row.custom_fields_data ? JSON.parse(row.custom_fields_data) : null; } catch (_) {}
+  if (!cfd) return [];
+  const out = [];
+  const pre = cfd.customer_prefill || {};
+  const L = FU_DETAIL_LABELS;
+  Object.keys(L.prefill).forEach(function(k) {
+    if (!pre[k]) return;
+    out.push([L.prefill[k], k === 'job_type' ? (FU_JOB_TYPES[pre[k]] || pre[k]) : pre[k], false]);
+  });
+  if (pre.salary_bank_id) out.push(['البنك', cfd.salary_bank_name || ('#' + pre.salary_bank_id), false]);
+  const ex = cfd.extra_fields || {};
+  Object.keys(L.extra).forEach(function(k) {
+    if (ex[k]) out.push([L.extra[k], ex[k], L.longKeys.indexOf(k) !== -1]);
+  });
+  const ob = cfd.obligations || {};
+  L.obligations.forEach(function(o) {
+    if (ob[o.key]) out.push([o.label, ob[o.key] + ' / شهر', false]);
+  });
+  return out;
+}
+
+function followupDetailsGridHtml(row, hidden) {
+  const entries = followupDetailEntries(row);
+  if (!entries.length) return '';
+  const items = entries.map(function(e) {
+    return '<div class="' + (e[2] ? 'col-span-2 ' : '') + 'min-w-0"><span class="text-xs text-gray-500">' + escapeHtml(e[0]) +
+      ':</span> <span class="text-gray-800 whitespace-pre-wrap break-words">' + escapeHtml(String(e[1])) + '</span></div>';
+  }).join('');
+  return '<div class="' + (hidden ? 'hidden ' : '') + 'mt-2 p-3 bg-slate-50 border border-slate-200 rounded-lg grid grid-cols-2 gap-x-4 gap-y-1.5 text-sm">' + items + '</div>';
+}
+
+function followupDetailsHtml(row) {
+  const entries = followupDetailEntries(row);
+  if (!entries.length) return '';
+  return '<div class="mt-3">' +
+    '<button type="button" onclick="toggleFollowupDetails(this)" class="text-xs font-semibold text-indigo-600 hover:text-indigo-800">' +
+    '<i class="fas fa-chevron-down ml-1"></i>تفاصيل العميل (' + entries.length + ')</button>' +
+    followupDetailsGridHtml(row, true) + '</div>';
+}
+
+function toggleFollowupDetails(btn) {
+  const panel = btn.nextElementSibling;
+  if (!panel) return;
+  const open = panel.classList.toggle('hidden') === false;
+  btn.querySelector('i').className = 'fas ml-1 ' + (open ? 'fa-chevron-up' : 'fa-chevron-down');
+}
+`
+
+/** customer_prefill keys managed by the ad form; other keys already stored on an ad are preserved on edit. */
+const FOLLOWUP_FORM_PREFILL_KEYS = [
+  'email', 'national_id', 'city', 'employer_name', 'job_title', 'property_owner', 'real_estate_office',
+  'basic_salary', 'monthly_salary', 'date_of_birth', 'work_start_date', 'job_type', 'military_rank',
+  'product_type', 'property_type', 'salary_bank_id',
+]
+
+type FollowupDetailsInput = {
+  customerPrefill: Record<string, string>
+  extraFields: Record<string, string>
+  obligationValues: Record<string, number>
+  salaryBankName: string
+}
+
+/** Validates the optional customer-form data posted by the ad create/edit form. */
+async function parseFollowupDetailsInput(db: D1Database, tenantId: number, body: any): Promise<FollowupDetailsInput> {
+  const rawPrefill = (body?.prefill && typeof body.prefill === 'object' ? body.prefill : {}) as Record<string, unknown>
+  const customerPrefill: Record<string, string> = {}
+  for (const key of ['email', 'national_id', 'city', 'employer_name', 'job_title', 'property_owner', 'real_estate_office']) {
+    const v = String(rawPrefill[key] ?? '').trim().slice(0, 200)
+    if (v) customerPrefill[key] = v
+  }
+  for (const key of ['basic_salary', 'monthly_salary']) {
+    const n = parseFloat(String(rawPrefill[key] ?? '').replace(/[,\s]/g, ''))
+    if (Number.isFinite(n) && n >= 0 && String(rawPrefill[key] ?? '').trim() !== '') customerPrefill[key] = String(n)
+  }
+  for (const key of ['date_of_birth', 'work_start_date']) {
+    const v = String(rawPrefill[key] ?? '').trim()
+    if (isIsoDateString(v)) customerPrefill[key] = v
+  }
+  const jobType = matchCustomerJobTypeOption(rawPrefill.job_type as string)
+  if (jobType) customerPrefill.job_type = jobType
+  const rank = String(rawPrefill.military_rank ?? '').trim().slice(0, 100)
+  if (rank) customerPrefill.military_rank = rank
+  const product = matchDropdownOption(rawPrefill.product_type as string, CUSTOMER_PRODUCT_TYPE_OPTIONS)
+  if (product) customerPrefill.product_type = product
+  const property = matchDropdownOption(rawPrefill.property_type as string, CUSTOMER_PROPERTY_TYPE_OPTIONS)
+  if (property) customerPrefill.property_type = property
+  let salaryBankName = ''
+  const bankId = Number.parseInt(String(rawPrefill.salary_bank_id ?? ''), 10)
+  if (Number.isFinite(bankId) && bankId > 0) {
+    const bank = await db
+      .prepare(`SELECT id, bank_name FROM banks WHERE id = ? AND tenant_id = ? AND is_active = 1 LIMIT 1`)
+      .bind(bankId, tenantId)
+      .first<{ id: number; bank_name: string }>()
+      .catch(() => null)
+    if (bank) {
+      customerPrefill.salary_bank_id = String(bankId)
+      salaryBankName = bank.bank_name
+    }
+  }
+  return {
+    customerPrefill,
+    extraFields: sanitizeFollowupExtraFields(body?.extra),
+    obligationValues: sanitizeFollowupObligations(body?.obligations),
+    salaryBankName,
+  }
+}
+
+/**
+ * Builds the custom_fields_data JSON. With `existingRaw` (edit), keys this form doesn't manage are kept
+ * (other customer_prefill keys, or whatever else a contact form stored there); managed keys are replaced.
+ */
+function mergeFollowupCustomFields(existingRaw: string | null, d: FollowupDetailsInput): string | null {
+  let base: Record<string, any> = {}
+  if (existingRaw) {
+    try {
+      const parsed = JSON.parse(existingRaw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed
+    } catch { /* unreadable → start clean */ }
+  }
+  const keptPrefill: Record<string, string> = {}
+  const oldPrefill = base.customer_prefill && typeof base.customer_prefill === 'object' ? base.customer_prefill : {}
+  for (const k of Object.keys(oldPrefill)) {
+    if (!FOLLOWUP_FORM_PREFILL_KEYS.includes(k)) keptPrefill[k] = oldPrefill[k]
+  }
+  const prefill = { ...keptPrefill, ...d.customerPrefill }
+  const out: Record<string, any> = { ...base }
+  delete out.customer_prefill
+  delete out.extra_fields
+  delete out.obligations
+  delete out.salary_bank_name
+  if (Object.keys(prefill).length) out.customer_prefill = prefill
+  if (Object.keys(d.extraFields).length) out.extra_fields = d.extraFields
+  if (Object.keys(d.obligationValues).length) out.obligations = d.obligationValues
+  if (d.salaryBankName) out.salary_bank_name = d.salaryBankName
+  return Object.keys(out).length ? JSON.stringify(out) : null
+}
+
+function sanitizeFollowupExtraFields(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const f of FOLLOWUP_EXTRA_FIELDS) {
+    const v = String((raw as Record<string, unknown>)[f.key] ?? '').trim().slice(0, f.max)
+    if (v) out[f.key] = v
+  }
+  return out
+}
+
+function sanitizeFollowupObligations(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const f of FOLLOWUP_OBLIGATION_FIELDS) {
+    const n = parseFloat(String((raw as Record<string, unknown>)[f.key] ?? '').replace(/[,\s]/g, ''))
+    if (Number.isFinite(n) && n > 0) out[f.key] = n
+  }
+  return out
+}
+
+function isIsoDateString(v: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v))
 }
 
 function normalizeContactFollowupRowForApi<T extends Record<string, unknown>>(row: T): T {
@@ -2816,6 +3062,23 @@ app.use('*', async (c, next) => {
   await next()
 })
 
+// Role 7 (ads clerk): deny-by-default on every API except the manual follow-up form's two calls
+// and the pre-auth/logout endpoints (needed so a stale clerk cookie can't block signing in as someone else).
+app.use('/api/*', async (c, next) => {
+  const path = new URL(c.req.url).pathname
+  const method = c.req.method
+  const info = await getUserInfo(c)
+  if (!info.userId || !isAdsClerkRole(info.roleId)) return next()
+
+  const allowed =
+    ['/api/auth/login', '/api/auth/verify-otp', '/api/auth/logout',
+      '/api/auth/forgot-password', '/api/auth/verify-reset-code', '/api/auth/reset-password'].includes(path) ||
+    (method === 'POST' && path === '/api/follow-ups/manual') ||
+    (method === 'GET' && path === '/api/follow-ups/import/assign-options')
+  if (!allowed) return c.json({ success: false, error: 'Forbidden' }, 403)
+  return next()
+})
+
 // Role 5 (bank agent) previously had a separate API whitelist here.
 // Per-request IP restriction re-check for tenants with login_ip_restriction_enabled = 1.
 // Prevents a stolen session cookie from being used from a different IP mid-session.
@@ -3669,6 +3932,7 @@ const PERSISTENT_SIDEBAR_ALLOWED_LINKS: Record<string, readonly string[]> = {
     '/admin/follow-ups',
     '/admin/contact-affiliates',
     '/admin/link-stats',
+    '/admin/reports/sources',
     '/admin/chat',
   ],
   '2': [
@@ -3688,6 +3952,7 @@ const PERSISTENT_SIDEBAR_ALLOWED_LINKS: Record<string, readonly string[]> = {
     '/admin/follow-ups',
     '/admin/contact-affiliates',
     '/admin/link-stats',
+    '/admin/reports/sources',
     '/calculator',
     '/',
     '/admin/company-settings',
@@ -3913,7 +4178,7 @@ const STAFF_ACTIVITY_TRACKER_SCRIPT = `
 </script>
 `
 
-function injectPersistentAdminSidebar(pathname: string, html: string, opts?: { roleId: number; userId?: number | null }): string {
+function injectPersistentAdminSidebar(pathname: string, html: string, opts?: { roleId: number; userId?: number | null; accounting?: boolean }): string {
   if (!pathname.startsWith('/admin/')) return html
   if (pathname === '/admin/contracts' || pathname.startsWith('/admin/contracts/')) return html
   if (html.includes('id="global-persistent-sidebar"')) return html
@@ -4232,6 +4497,7 @@ function injectPersistentAdminSidebar(pathname: string, html: string, opts?: { r
         <a href="/admin/reports/staff-active-time" data-companyadmin-only="true"><i class="fas fa-stopwatch"></i>وقت النشاط للموظفين</a>
         <a href="/admin/reports/hr"><i class="fas fa-users-cog"></i>تقرير الموارد البشرية</a>
         <a href="/admin/reports/contracts"><i class="fas fa-file-signature"></i>تقرير العقود</a>
+        <a href="/admin/reports/sources"><i class="fas fa-diagram-project"></i>تقرير المصادر</a>
         <a href="/admin/reports/workflow" data-superadmin-only="true"><i class="fas fa-project-diagram"></i>تقرير سير العمل</a>
         <a href="/admin/reports/tenants" data-superadmin-only="true"><i class="fas fa-globe"></i>تقرير الشركات</a>
       </div>
@@ -4264,6 +4530,7 @@ function injectPersistentAdminSidebar(pathname: string, html: string, opts?: { r
     <a href="/admin/my-hr"><i class="fas fa-id-badge"></i>خدمات الموظف</a>
     <a href="/admin/my-profile"><i class="fas fa-id-card"></i>ملفي الشخصي</a>
     <a href="/admin/contracts"><i class="fas fa-file-contract"></i>إدارة العقود</a>
+    ${opts?.accounting ? '<a href="/admin/accounting"><i class="fas fa-sack-dollar"></i>النظام المالي</a>' : ''}
     <hr class="gps-divider">
     <a href="/admin/users"><i class="fas fa-user-shield"></i>المستخدمين</a>
     <a href="/admin/roles" data-superadmin-only="true"><i class="fas fa-user-tag"></i>الأدوار والصلاحيات</a>
@@ -4289,6 +4556,7 @@ ${isAdminPanelRail ? `
   (function () {
     var ALLOWED = ${allowedLinksJson};
     var ROLE_ID = ${effectiveRoleId};
+    var ACCOUNTING = ${opts?.accounting ? 'true' : 'false'};
     window.USER_ROLE_ID = ROLE_ID;
 
     function applyGlobalSidebarPermissions() {
@@ -4407,7 +4675,8 @@ ${isAdminPanelRail ? `
           normalizedHref === '/admin/panel' ||
           normalizedHref === '/calculator' ||
           normalizedHref.indexOf('/c/') === 0;
-        var canShow = isAlways || userAllowed.indexOf(normalizedHref) !== -1;
+        var canShow = isAlways || userAllowed.indexOf(normalizedHref) !== -1 ||
+          (ACCOUNTING && normalizedHref === '/admin/accounting');
         var hiddenByCount = link.getAttribute('data-gps-hidden-by-count') === '1';
         if (canShow && !hiddenByCount) {
           link.style.display = 'flex';
@@ -4791,6 +5060,15 @@ app.use('/admin/*', async (c, next) => {
   // Super-admin-only pages
   // Use c.req.path directly (it's available in Hono)
   const pathname = c.req.path || ''
+
+  // Ads clerk (role 7): the add form only. Everything else under /admin bounces back to it.
+  const isAdsClerk = isAdsClerkRole(info.roleId)
+  if (isAdsClerk && pathname !== '/admin/follow-ups/add') {
+    return c.redirect('/admin/follow-ups/add')
+  }
+  if (isAccountingPath(pathname) && !info.isAccountant) {
+    return c.redirect(getAdminAccessDeniedRedirect(info.roleId))
+  }
   const isSuperAdminOnly = SUPER_ADMIN_ONLY_ADMIN_PATH_PREFIXES.some(
     (prefix) => pathname === prefix || pathname.startsWith(prefix + '/')
   )
@@ -4867,7 +5145,10 @@ app.use('/admin/*', async (c, next) => {
             updated = stripSuperAdminLinksFromHtml(updated)
           }
           const effectiveSidebarRole = normalizeRoleId(info.roleId) ?? 4
-          updated = injectPersistentAdminSidebar(pathname, updated, { roleId: effectiveSidebarRole, userId: info.userId })
+          // Ads clerk gets no sidebar / chat widget.
+          if (!isAdsClerk) {
+            updated = injectPersistentAdminSidebar(pathname, updated, { roleId: effectiveSidebarRole, userId: info.userId, accounting: info.isAccountant })
+          }
           const headers = new Headers(res.headers)
           headers.set('content-type', 'text/html; charset=UTF-8')
           c.res = new Response(updated, { status: res.status, statusText: res.statusText, headers })
@@ -4912,7 +5193,7 @@ app.get('/api/user-info', async (c) => {
         full_name: user.full_name,
         email: user.email,
         tenant_id: user.tenant_id,
-        role_id: normalizeRoleId(user.role_id)
+        role_id: info.roleId
       }
     })
   } catch (error: any) {
@@ -6457,6 +6738,7 @@ app.delete('/api/tenants/:tenantRef', async (c) => {
 
 // AUTHENTICATION & AUTHORIZATION APIs — see src/routes/auth.ts
 app.route('/', authRoutes)
+app.route('/', accountingRoutes)
 
 // BANKS APIs — see src/routes/banks.ts
 app.route('/', banksRoutes)
@@ -6566,16 +6848,10 @@ app.put('/api/packages/:id', async (c) => {
 // Get all subscriptions
 app.get('/api/subscriptions', async (c) => {
   try {
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
     
     let query = `
       SELECT 
@@ -6612,16 +6888,10 @@ app.post('/api/subscriptions', async (c) => {
     const status = formData.get('status') || 'active'
     const calculations_used = formData.get('calculations_used') || 0
     
-    // Get tenant_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
     
     const result = await c.env.DB.prepare(`
       INSERT INTO subscriptions (company_name, package_id, start_date, end_date, status, calculations_used, tenant_id)
@@ -6817,12 +7087,12 @@ app.get('/api/users', async (c) => {
              (SELECT role_name FROM roles WHERE id = u.role_id) AS role_name,
              (SELECT description FROM roles WHERE id = u.role_id) AS role_description,
              t.company_name AS tenant_name,
-             (SELECT COUNT(DISTINCT permission_id) FROM role_permissions WHERE role_id = u.role_id) AS permissions_count,
+             (SELECT COUNT(DISTINCT permission_id) FROM role_permissions WHERE role_id = CASE u.role_id WHEN 8 THEN 2 ELSE u.role_id END) AS permissions_count,
              (SELECT name FROM tenant_locations WHERE id = u.assigned_location_id) AS branch_name
       FROM users u
       LEFT JOIN tenants t ON u.tenant_id = t.id`
     
-    // Superadmin (role_id = 1) can see all users
+    if (roleId !== 1 && !tenantId) return c.json({ success: false, error: 'Forbidden' }, 403)
     // Other roles see only their tenant's users + bank agents whose bank belongs to the same tenant
     if (roleId !== 1 && tenantId) {
       query += ` WHERE (u.tenant_id = ${tenantId} OR (u.role_id IN (5, 15, 6) AND EXISTS (SELECT 1 FROM banks b WHERE b.id = u.assigned_bank_id AND b.tenant_id = ${tenantId})))`
@@ -6834,6 +7104,7 @@ app.get('/api/users', async (c) => {
     const { results } = await c.env.DB.prepare(query).all()
     const normalizedResults = (results || []).map((u: any) => ({
       ...u,
+      password: undefined,
       role_name: getRoleDisplayName(u.role_id, u.role_name),
       company_name: u.tenant_name || null,
     }))
@@ -6912,6 +7183,9 @@ app.post('/api/users', async (c) => {
       return c.json({ success: false, error: 'Unauthorized' }, 401)
     }
 
+    if (!isSuperAdminUser(userInfo) && userInfo.roleId !== 2) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
     const requestedRoleId = Number.parseInt(String(role_id || ''), 10)
     if (Number.isNaN(requestedRoleId)) {
       return c.json({ success: false, error: 'Invalid role_id' }, 400)
@@ -6940,6 +7214,14 @@ app.post('/api/users', async (c) => {
         return c.json({ success: false, error: 'No tenant context' }, 400)
       }
       tenant_id = userInfo.tenantId
+    }
+
+    const accountantError = await accountantUserWriteError(c.env.DB, userInfo, {
+      requestedRoleId,
+      targetTenantId: tenant_id,
+    })
+    if (accountantError) {
+      return c.json({ success: false, error: accountantError }, 403)
     }
 
     let assigned_bank_id: number | null = null
@@ -7196,6 +7478,18 @@ app.put('/api/users/:id', async (c) => {
     } | null
     if (!target) {
       return c.json({ success: false, error: 'User not found' }, 404)
+    }
+    if (!isSuperAdminUser(requester) && (requester.roleId !== 2 || !requester.tenantId ||
+        requester.tenantId !== target.tenant_id || normalizeRoleId(target.role_id) === 1)) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
+    const accountantError = await accountantUserWriteError(c.env.DB, requester, {
+      currentRoleId: target.role_id,
+      requestedRoleId,
+      targetTenantId: target.tenant_id,
+    })
+    if (accountantError) {
+      return c.json({ success: false, error: accountantError }, 403)
     }
     const roleChange = await validateStaffRoleChange(
       c.env.DB,
@@ -8073,7 +8367,20 @@ app.post('/api/customers', async (c) => {
   try {
     const formData = await c.req.formData()
     const full_name = formData.get('full_name') as string
-    const rawPhone = formData.get('phone') as string
+    let rawPhone = formData.get('phone') as string
+    // Converting a follow-up task: low roles can't change the phone, so take it from the follow-up itself.
+    const enrollTaskIdForPhone = Number.parseInt(String(formData.get('task_id') ?? ''), 10)
+    if (Number.isFinite(enrollTaskIdForPhone) && enrollTaskIdForPhone > 0) {
+      const phoneGateUser = await getUserInfo(c)
+      if (!canEditCustomerPhone(phoneGateUser.roleId) && phoneGateUser.tenantId) {
+        const taskPhoneRow = await c.env.DB.prepare(
+          `SELECT f.customer_phone FROM company_contact_followup_tasks t
+           JOIN company_contact_followups f ON f.id = t.followup_id
+           WHERE t.id = ? AND t.tenant_id = ? LIMIT 1`
+        ).bind(enrollTaskIdForPhone, phoneGateUser.tenantId).first<{ customer_phone: string | null }>()
+        if (taskPhoneRow?.customer_phone) rawPhone = taskPhoneRow.customer_phone
+      }
+    }
     const normalizedPhoneResult = normalizeCustomerPhoneForStorage(rawPhone)
     if (!normalizedPhoneResult.normalized) {
       if (inlineCustomerForm) {
@@ -8674,7 +8981,36 @@ app.post('/api/customers', async (c) => {
           .bind(national_id_expiry, createdCustomerId).run()
       } catch (_) { /* column may not exist until migration 0147 */ }
     }
+    // Ad-only fields (support, property price, category, ...) carried over from a converted ad.
+    const extraFieldsFromForm = (() => {
+      try {
+        return sanitizeFollowupExtraFields(JSON.parse(String(formData.get('extra_fields_json') ?? '{}')))
+      } catch {
+        return {}
+      }
+    })()
+    if (createdCustomerId && Object.keys(extraFieldsFromForm).length) {
+      try {
+        await c.env.DB.prepare('UPDATE customers SET extra_fields_json = ? WHERE id = ?')
+          .bind(JSON.stringify(extraFieldsFromForm), createdCustomerId).run()
+      } catch (_) { /* column may not exist until migration 0160 */ }
+    }
     const normRoleAfterInsert = normalizeRoleId(userInfo.roleId)
+    // Role 2/1 may backdate the registration date (YYYY-MM-DD, not in the future); keep current time-of-day.
+    const customerAddedDate = String(formData.get('customer_added_date') ?? '').trim()
+    if (
+      createdCustomerId &&
+      (normRoleAfterInsert === 2 || normRoleAfterInsert === 1) &&
+      /^\d{4}-\d{2}-\d{2}$/.test(customerAddedDate) &&
+      !Number.isNaN(Date.parse(customerAddedDate)) &&
+      customerAddedDate <= new Date().toISOString().slice(0, 10)
+    ) {
+      await c.env.DB.prepare(
+        `UPDATE customers SET created_at = ? || ' ' || strftime('%H:%M:%S', 'now') WHERE id = ?`
+      )
+        .bind(customerAddedDate, createdCustomerId)
+        .run()
+    }
     if (creatorUserId && createdCustomerId) {
       try {
         const uidNum = Number(creatorUserId)
@@ -8901,12 +9237,13 @@ app.post('/api/customers/:id', async (c) => {
       return c.redirect('/login')
     }
     const existingCustomer = await c.env.DB.prepare(
-      'SELECT id, tenant_id, enrollment_source, enrollment_source_label FROM customers WHERE id = ?'
+      'SELECT id, tenant_id, phone, enrollment_source, enrollment_source_label FROM customers WHERE id = ?'
     )
       .bind(id)
       .first() as {
       id: number
       tenant_id: number | null
+      phone?: string | null
       enrollment_source?: string | null
       enrollment_source_label?: string | null
     } | null
@@ -8925,8 +9262,12 @@ app.post('/api/customers/:id', async (c) => {
       return c.json({ success: true })
     }
     const full_name = formData.get('full_name') as string
+    // Low roles cannot change the phone: ignore whatever the form sent and keep the stored value.
+    const phoneLocked = !canEditCustomerPhone(userInfo.roleId)
     const rawPhone = formData.get('phone') as string
-    const normalizedPhoneResult = normalizeCustomerPhoneForStorage(rawPhone)
+    const normalizedPhoneResult = phoneLocked
+      ? { normalized: existingCustomer.phone ?? null, error: null }
+      : normalizeCustomerPhoneForStorage(rawPhone)
     if (!normalizedPhoneResult.normalized) {
       return c.html(`
         <!DOCTYPE html>
@@ -9493,6 +9834,75 @@ app.post('/api/customers/:id/obligations', async (c) => {
       await c.env.DB.prepare('INSERT INTO customer_obligations (customer_id, obligation_type, total_amount, monthly_installment, due_date, tenant_id) VALUES (?, ?, ?, ?, ?, ?)').bind(id, type, total, monthly, due, customer.tenant_id).run()
     }
     await c.env.DB.prepare('UPDATE customers SET monthly_obligations = ? WHERE id = ?').bind(monthlySum, id).run()
+    return c.json({ success: true })
+  } catch (error: any) {
+    return c.json({ success: false, error: error.message }, 500)
+  }
+})
+
+// Additional phone numbers for a customer. Anyone who can access the customer may add one;
+// removal is limited to roles that may edit the primary phone.
+async function loadCustomerForPhones(c: any, userInfo: UserInfo) {
+  const customer = await c.env.DB.prepare('SELECT id, tenant_id, phone FROM customers WHERE id = ?')
+    .bind(c.req.param('id'))
+    .first() as { id: number; tenant_id: number | null; phone: string | null } | null
+  if (!customer) return { error: c.json({ success: false, error: 'Not found' }, 404) }
+  if (!(await canUserAccessCustomer(c.env.DB, userInfo, customer))) {
+    return { error: c.json({ success: false, error: 'Forbidden' }, 403) }
+  }
+  return { customer }
+}
+
+app.get('/api/customers/:id/phones', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId || !userInfo.roleId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    const { customer, error } = await loadCustomerForPhones(c, userInfo)
+    if (error) return error
+    const rows = await c.env.DB.prepare(
+      'SELECT id, phone, label, created_at FROM customer_phones WHERE customer_id = ? ORDER BY id'
+    ).bind(customer!.id).all()
+    return c.json({ success: true, phones: rows.results || [] })
+  } catch (error: any) {
+    return c.json({ success: false, error: error.message }, 500)
+  }
+})
+
+app.post('/api/customers/:id/phones', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId || !userInfo.roleId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    const { customer, error } = await loadCustomerForPhones(c, userInfo)
+    if (error) return error
+    const body = (await c.req.json().catch(() => ({}))) as { phone?: string; label?: string }
+    const normalized = normalizeCustomerPhoneForStorage(body?.phone)
+    if (!normalized.normalized) return c.json({ success: false, error: normalized.error }, 400)
+    if (normalized.normalized === customer!.phone) {
+      return c.json({ success: false, error: 'هذا هو الرقم الأساسي للعميل' }, 409)
+    }
+    const label = String(body?.label ?? '').trim().slice(0, 60) || null
+    const inserted = await c.env.DB.prepare(
+      `INSERT OR IGNORE INTO customer_phones (customer_id, tenant_id, phone, label, created_by) VALUES (?, ?, ?, ?, ?)`
+    ).bind(customer!.id, customer!.tenant_id, normalized.normalized, label, userInfo.userId).run()
+    if (!inserted.meta?.changes) return c.json({ success: false, error: 'الرقم مضاف مسبقاً' }, 409)
+    return c.json({
+      success: true,
+      phone: { id: inserted.meta.last_row_id, phone: normalized.normalized, label }
+    })
+  } catch (error: any) {
+    return c.json({ success: false, error: error.message }, 500)
+  }
+})
+
+app.delete('/api/customers/:id/phones/:phoneId', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId || !userInfo.roleId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!canEditCustomerPhone(userInfo.roleId)) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const { customer, error } = await loadCustomerForPhones(c, userInfo)
+    if (error) return error
+    await c.env.DB.prepare('DELETE FROM customer_phones WHERE id = ? AND customer_id = ?')
+      .bind(c.req.param('phoneId'), customer!.id).run()
     return c.json({ success: true })
   } catch (error: any) {
     return c.json({ success: false, error: error.message }, 500)
@@ -10955,20 +11365,10 @@ app.get('/api/workflow/my-tasks/:userId', async (c) => {
 // Get all payments (with tenant filtering)
 app.get('/api/payments', async (c) => {
   try {
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    
-    if (token) {
-      try {
-        // Decode token (format: userId:tenantId:timestamp:random)
-        const decoded = atob(token)
-        const [userId, tenantId] = decoded.split(':')
-        tenant_id = tenantId === 'null' ? null : parseInt(tenantId)
-      } catch (e) {
-        // Token invalid or expired
-      }
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
     
     let query = `
       SELECT 
@@ -11001,18 +11401,11 @@ app.get('/api/payments', async (c) => {
 // Create new payment
 app.post('/api/payments', async (c) => {
   try {
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    
-    if (!token) {
-      return c.json({ success: false, error: 'غير مصرح' }, 401)
-    }
-    
-    // Decode token (format: userId:tenantId:timestamp:random)
-    const decoded = atob(token)
-    const [userId, tenantId] = decoded.split(':')
-    const tenant_id = tenantId === 'null' ? null : parseInt(tenantId)
-    const created_by = parseInt(userId)
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
+    const created_by = session.userId
     
     if (!tenant_id) {
       return c.json({ success: false, error: 'يجب أن تكون مرتبطاً بشركة' }, 403)
@@ -11053,17 +11446,10 @@ app.post('/api/payments', async (c) => {
 // Delete payment
 app.delete('/api/payments/:id', async (c) => {
   try {
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    
-    if (!token) {
-      return c.json({ success: false, error: 'غير مصرح' }, 401)
-    }
-    
-    // Decode token (format: userId:tenantId:timestamp:random)
-    const decoded = atob(token)
-    const [userId, tenantId] = decoded.split(':')
-    const tenant_id = tenantId === 'null' ? null : parseInt(tenantId)
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
     const id = c.req.param('id')
     
     // Verify payment belongs to this tenant
@@ -11755,18 +12141,7 @@ app.put('/api/financing-requests/:id', async (c) => {
       return c.json({ success: false, error: 'Forbidden' }, 403)
     }
 
-    const authHeader = c.req.header('Authorization')
-    let tenantId = null
-    
-    // Extract tenant_id from JWT token
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.substring(7)
-      const parts = token.split('.')
-      if (parts.length === 3) {
-        const payload = JSON.parse(atob(parts[1]))
-        tenantId = payload.tenant_id || null
-      }
-    }
+    const tenantId = userInfo.tenantId
 
     if (normRid === 4 || normRid === 5) {
       if (!(await canUserAccessRequestWorkflow(c.env.DB, userInfo, Number(id)))) {
@@ -12465,24 +12840,64 @@ app.put('/api/requests/:id/complete', async (c) => {
 
     const id = c.req.param('id')
 
-    const req = await c.env.DB.prepare(`SELECT customer_id FROM financing_requests WHERE id = ?`).bind(id).first()
+    const req = await c.env.DB.prepare(`SELECT customer_id FROM financing_requests WHERE id = ?`)
+      .bind(id).first<{ customer_id: number }>()
     if (!req) return c.json({ success: false, error: 'Request not found' }, 404)
+    if (!(await canUserAccessRequestWorkflow(c.env.DB, userInfo, Number(id)))) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
 
-    await c.env.DB.prepare(`
-      UPDATE financing_requests
-      SET is_completed = 1, completed_at = CURRENT_TIMESTAMP, completed_by = ?, status = 'completed'
-      WHERE id = ?
-    `).bind(userInfo.userId, id).run()
-
-    await c.env.DB.prepare(`
-      UPDATE customers
-      SET is_completed = 1, completed_at = CURRENT_TIMESTAMP, completed_by = ?
-      WHERE id = ?
-    `).bind(userInfo.userId, (req as any).customer_id).run()
+    await c.env.DB.batch([
+      c.env.DB.prepare(`
+        UPDATE financing_requests
+        SET is_completed = 1, completed_at = CURRENT_TIMESTAMP, completed_by = ?, status = 'completed'
+        WHERE id = ? AND COALESCE(is_completed, 0) = 0
+      `).bind(userInfo.userId, id),
+      c.env.DB.prepare(`
+        UPDATE customers
+        SET is_completed = 1, completed_at = CURRENT_TIMESTAMP, completed_by = ?
+        WHERE id = ? AND COALESCE(is_completed, 0) = 0
+      `).bind(userInfo.userId, req.customer_id),
+    ])
 
     return c.json({ success: true })
   } catch (error: any) {
     console.error('Error completing request:', error)
+    return c.json({ success: false, error: error.message }, 500)
+  }
+})
+
+// Reopen a completed customer (and their completed requests) — super admin (1) and company admin (2) only
+app.put('/api/customers/:id/reopen', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    const _rid = normalizeRoleId(userInfo.roleId)
+    if (_rid !== 1 && _rid !== 2) return c.json({ success: false, error: 'Forbidden' }, 403)
+
+    const id = c.req.param('id')
+    const customer = await c.env.DB.prepare(`SELECT id, tenant_id FROM customers WHERE id = ? AND is_completed = 1`).bind(id).first() as any
+    if (!customer) return c.json({ success: false, error: 'Customer not found' }, 404)
+    if (_rid === 2 && Number(customer.tenant_id) !== Number(userInfo.tenantId)) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
+
+    await c.env.DB.batch([
+      c.env.DB.prepare(`
+        UPDATE financing_requests
+        SET is_completed = 0, completed_at = NULL, completed_by = NULL, status = 'approved'
+        WHERE customer_id = ? AND is_completed = 1
+      `).bind(id),
+      c.env.DB.prepare(`
+        UPDATE customers
+        SET is_completed = 0, completed_at = NULL, completed_by = NULL
+        WHERE id = ?
+      `).bind(id),
+    ])
+
+    return c.json({ success: true })
+  } catch (error: any) {
+    console.error('Error reopening customer:', error)
     return c.json({ success: false, error: error.message }, 500)
   }
 })
@@ -13121,7 +13536,7 @@ app.get('/api/users/:userId/permissions', async (c) => {
     const result = await c.env.DB.prepare(`
       SELECT p.* FROM permissions p
       INNER JOIN role_permissions rp ON p.id = rp.permission_id
-      INNER JOIN users u ON u.role_id = rp.role_id
+      INNER JOIN users u ON rp.role_id = CASE u.role_id WHEN 8 THEN 2 ELSE u.role_id END
       WHERE u.id = ?
       ORDER BY p.category, p.id
     `).bind(userId).all()
@@ -13169,7 +13584,7 @@ app.post('/api/users/check-permission', async (c) => {
     const result = await c.env.DB.prepare(`
       SELECT COUNT(*) as has_permission FROM permissions p
       INNER JOIN role_permissions rp ON p.id = rp.permission_id
-      INNER JOIN users u ON u.role_id = rp.role_id
+      INNER JOIN users u ON rp.role_id = CASE u.role_id WHEN 8 THEN 2 ELSE u.role_id END
       WHERE u.id = ? AND p.permission_key = ?
     `).bind(user_id, permission_key).first()
     
@@ -13193,8 +13608,11 @@ app.get('/api/roles', async (c) => {
       GROUP BY r.id
       ORDER BY r.id
     `).all()
+
+    const canAssignAccountant = await canManageAccountants(c.env.DB, await getUserInfo(c))
+    const roles = result.results.filter((r: any) => canAssignAccountant || !isAccountantRole(r.id))
     
-    return c.json({ success: true, data: result.results })
+    return c.json({ success: true, data: roles })
   } catch (error: any) {
     return c.json({ success: false, error: error.message }, 500)
   }
@@ -13449,16 +13867,10 @@ app.get('/api/reports/statistics', async (c) => {
     const fromDate = c.req.query('from_date')
     const toDate = c.req.query('to_date')
     
-    // Get tenant_id from auth token
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
     
     // Build where clause
     let whereClause = '1=1'
@@ -16680,6 +17092,7 @@ app.get('/admin/customers/completed', async (c) => {
       } else query += ' AND 1 = 0'
     } else query += ' AND 1 = 0'
     query += ' ORDER BY customers.completed_at DESC'
+    const canReopenCompleted = normalizeRoleId(userInfo.roleId) === 1 || normalizeRoleId(userInfo.roleId) === 2
 
     const customers = queryParams.length > 0
       ? await c.env.DB.prepare(query).bind(...queryParams).all()
@@ -16749,6 +17162,9 @@ app.get('/admin/customers/completed', async (c) => {
                   <a href="/admin/customers/${c.id}" class="inline-flex items-center gap-1 px-3 py-1 rounded text-xs bg-blue-100 hover:bg-blue-200 text-blue-700 font-medium transition-colors">
                     <i class="fas fa-eye"></i> عرض
                   </a>
+                  ${canReopenCompleted ? `<button type="button" onclick="reopenCustomer(${c.id})" class="inline-flex items-center gap-1 px-3 py-1 rounded text-xs bg-amber-100 hover:bg-amber-200 text-amber-700 font-medium transition-colors">
+                    <i class="fas fa-undo"></i> إلغاء الإكمال
+                  </button>` : ''}
                 </td>
               </tr>
             `).join('')}
@@ -16770,6 +17186,15 @@ app.get('/admin/customers/completed', async (c) => {
         if (show) count++;
       }
       document.getElementById('completedCount').textContent = count;
+    }
+    async function reopenCustomer(id) {
+      if (!confirm('إلغاء إكمال هذا العميل وإعادته إلى القائمة النشطة؟')) return;
+      try {
+        const res = await fetch('/api/customers/' + id + '/reopen', { method: 'PUT' });
+        const data = await res.json();
+        if (data.success) location.reload();
+        else alert(data.error || 'تعذر إلغاء الإكمال');
+      } catch (e) { alert('تعذر إلغاء الإكمال'); }
     }
   </script>
 </body>
@@ -16978,7 +17403,7 @@ app.get('/admin/customers/add', async (c) => {
   const userInfo = await getUserInfo(c)
   const rawPrefillName = String(c.req.query('full_name') ?? c.req.query('name') ?? '').trim()
   const prefillFullName = rawPrefillName.slice(0, 400)
-  const prefillPhone = customerPhoneInputValue(c.req.query('phone'))
+  let prefillPhone = customerPhoneInputValue(c.req.query('phone'))
   const prefillEnrollmentSourceRaw = String(c.req.query('enrollment_source') ?? '').trim()
   const prefillEnrollmentSource =
     prefillEnrollmentSourceRaw === 'affiliate' || prefillEnrollmentSourceRaw === 'calculator'
@@ -16988,6 +17413,53 @@ app.get('/admin/customers/add', async (c) => {
   const prefillNotes = String(c.req.query('notes') ?? '').trim().slice(0, 2000)
   const prefillTaskIdRaw = Number.parseInt(String(c.req.query('task_id') ?? ''), 10)
   const prefillTaskId = Number.isFinite(prefillTaskIdRaw) && prefillTaskIdRaw > 0 ? prefillTaskIdRaw : 0
+  // Ad data saved on the follow-up (custom_fields_data): URL params win, the ad fills the rest.
+  let adPrefill: Record<string, string> = {}
+  let adExtraFields: Record<string, string> = {}
+  let adObligations: Record<string, number> = {}
+  let addPhoneLocked = false
+  if (prefillTaskId && userInfo.tenantId) {
+    try {
+      const adRow = await c.env.DB.prepare(
+        `SELECT f.custom_fields_data, f.customer_phone FROM company_contact_followup_tasks t
+         JOIN company_contact_followups f ON f.id = t.followup_id
+         WHERE t.id = ? AND t.tenant_id = ? LIMIT 1`
+      ).bind(prefillTaskId, userInfo.tenantId).first<{ custom_fields_data: string | null; customer_phone: string | null }>()
+      if (adRow?.customer_phone && !canEditCustomerPhone(userInfo.roleId)) {
+        addPhoneLocked = true
+        prefillPhone = customerPhoneInputValue(adRow.customer_phone)
+      }
+      const cfd = adRow?.custom_fields_data ? JSON.parse(adRow.custom_fields_data) : null
+      if (cfd && typeof cfd === 'object') {
+        adPrefill = cfd.customer_prefill && typeof cfd.customer_prefill === 'object' ? cfd.customer_prefill : {}
+        adExtraFields = sanitizeFollowupExtraFields(cfd.extra_fields)
+        adObligations = sanitizeFollowupObligations(cfd.obligations)
+      }
+    } catch { /* prefill is best-effort */ }
+  }
+  const prefillQ = (key: string): string => {
+    const fromUrl = String(c.req.query(key) ?? '').trim()
+    return fromUrl || String(adPrefill[key] ?? '').trim()
+  }
+  const prefillField = (key: string) => escapeHtml(prefillQ(key).slice(0, 200))
+  // Dropdown prefills are re-validated here, so an unknown value in the URL is ignored.
+  const prefillJobType = matchCustomerJobTypeOption(prefillQ('job_type'))
+  const prefillProductType = matchDropdownOption(prefillQ('product_type'), CUSTOMER_PRODUCT_TYPE_OPTIONS)
+  const prefillPropertyType = matchDropdownOption(prefillQ('property_type'), CUSTOMER_PROPERTY_TYPE_OPTIONS)
+  const prefillNumber = (key: string) => {
+    const n = parseFloat(prefillQ(key))
+    return Number.isFinite(n) && n >= 0 ? String(n) : ''
+  }
+  const prefillDateIso = (key: string) => {
+    const v = prefillQ(key)
+    return isIsoDateString(v) ? v : ''
+  }
+  const prefillMilitaryRank = prefillQ('military_rank').slice(0, 100)
+  const prefillObligationRows = FOLLOWUP_OBLIGATION_FIELDS
+    .filter((f) => adObligations[f.key] != null)
+    .map((f) => ({ obligation_type: f.label, total_amount: 0, monthly_installment: adObligations[f.key] }))
+  // Safe to embed inside <script>/attribute contexts.
+  const safeJsonForHtml = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c')
   let prefillTaskData: { status: string | null; rating: number | null; rating_note: string | null } | null = null
   if (prefillTaskId && userInfo.tenantId) {
     prefillTaskData = await c.env.DB.prepare(
@@ -17038,7 +17510,10 @@ app.get('/admin/customers/add', async (c) => {
         `SELECT id, bank_name FROM banks WHERE tenant_id = ? AND is_active = 1 ORDER BY bank_name ASC`
       ).bind(resolvedTenantIdForLocations).all<{ id: number; bank_name: string }>()
       const salaryBanks = (salaryBanksRes.results || []) as Array<{ id: number; bank_name: string }>
-      salaryBankOptionsHtmlAdd += salaryBanks.map(b => `<option value="${b.id}">${escapeHtml(b.bank_name)}</option>`).join('')
+      const prefillSalaryBankId = Number.parseInt(prefillQ('salary_bank_id'), 10)
+      salaryBankOptionsHtmlAdd += salaryBanks.map(b =>
+        `<option value="${b.id}"${b.id === prefillSalaryBankId ? ' selected' : ''}>${escapeHtml(b.bank_name)}</option>`
+      ).join('')
     } catch (_) {}
   }
 
@@ -17066,6 +17541,56 @@ app.get('/admin/customers/add', async (c) => {
               </div>
             </div>`
     }
+  }
+
+  // Registration date: role 2/1 can backdate when the customer was added (hybrid Gregorian/Hijri picker).
+  let addedDateSectionHtml = ''
+  if (normRoleForAddPage === 2 || normRoleForAddPage === 1) {
+    addedDateSectionHtml = `
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <label class="block text-sm font-bold text-gray-700 mb-2">
+                  <i class="fas fa-calendar-plus text-teal-600 ml-1"></i>
+                  تاريخ إضافة العميل (اختياري)
+                </label>
+                <input type="hidden" name="customer_added_date" id="added_value">
+                <div class="flex gap-2 items-center flex-wrap">
+                  <div class="flex rounded-lg border border-gray-300 overflow-hidden flex-1 min-w-0">
+                    <input type="text" id="added_gregorian" placeholder="YYYY-MM-DD" autocomplete="off" class="flex-1 min-w-0 px-4 py-3 border-0 focus:ring-2 focus:ring-blue-500 focus:ring-inset">
+                    <div id="added_hijri_wrap" style="display:none" class="flex-1 min-w-0">
+                      <input type="text" id="added_hijri" placeholder="YYYY-MM-DD (هجري)" autocomplete="off" class="w-full px-4 py-3 border-0 focus:ring-2 focus:ring-blue-500 focus:ring-inset">
+                    </div>
+                  </div>
+                  <div class="flex rounded-lg border border-gray-300 bg-gray-50">
+                    <button type="button" id="added_toggle_gregorian" class="px-3 py-2 text-sm font-medium rounded-r-lg bg-blue-600 text-white" title="ميلادي">م</button>
+                    <button type="button" id="added_toggle_hijri" class="px-3 py-2 text-sm font-medium rounded-l-lg text-gray-600 hover:bg-gray-100" title="هجري">هـ</button>
+                  </div>
+                </div>
+                <p class="text-xs text-gray-500 mt-1">اتركه فارغاً لاستخدام تاريخ اليوم. لا يمكن اختيار تاريخ مستقبلي.</p>
+                <script>
+                  document.addEventListener('DOMContentLoaded', function () {
+                    var g=document.getElementById('added_gregorian'),h=document.getElementById('added_hijri'),hidden=document.getElementById('added_value'),btnG=document.getElementById('added_toggle_gregorian'),btnH=document.getElementById('added_toggle_hijri'),hw=document.getElementById('added_hijri_wrap');
+                    if(!g||!h||!hidden||!btnG||!btnH||!hw)return;
+                    var syn=false,gp=null,hp=null;
+                    function pad(n){return String(n).padStart(2,'0');}
+                    function gStr(d){return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());}
+                    function hStr(d){var ps=new Intl.DateTimeFormat('en-u-ca-islamic-umalqura',{year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(d);function f(t){return (ps.find(function(p){return p.type===t;})||{}).value;}return f('year')+'-'+f('month')+'-'+f('day');}
+                    function apply(d,from){syn=true;hidden.value=d?gStr(d):'';if(from!=='g'&&gp)gp.setDate(d||null,false);if(from!=='h'&&hp)hp.setDate(d||null,false);g.value=d?gStr(d):'';h.value=d?hStr(d):'';syn=false;}
+                    if(typeof flatpickr==='function'){
+                      gp=flatpickr(g,{dateFormat:'Y-m-d',maxDate:'today',disableMobile:true,onChange:function(sd){if(syn)return;apply(sd[0]||null,'g');}});
+                      if(typeof hijriCalendarPlugin==='function'&&window.luxon&&window.luxon.DateTime){
+                        hp=flatpickr(h,{locale:'ar',dateFormat:'Y-m-d',maxDate:'today',disableMobile:true,plugins:[hijriCalendarPlugin(window.luxon.DateTime,{showHijriDates:true,showHijriToggle:false})],onChange:function(sd){if(syn)return;apply(sd[0]||null,'h');}});
+                      }
+                    }
+                    if(!hp){btnH.style.display='none';}
+                    function setG(){g.style.display='';hw.style.display='none';btnG.className='px-3 py-2 text-sm font-medium rounded-r-lg bg-blue-600 text-white';btnH.className='px-3 py-2 text-sm font-medium rounded-l-lg text-gray-600 hover:bg-gray-100';}
+                    function setH(){g.style.display='none';hw.style.display='';btnG.className='px-3 py-2 text-sm font-medium rounded-r-lg text-gray-600 hover:bg-gray-100';btnH.className='px-3 py-2 text-sm font-medium rounded-l-lg bg-blue-600 text-white';}
+                    btnG.onclick=setG;btnH.onclick=setH;
+                    setG();
+                  });
+                </script>
+              </div>
+            </div>`
   }
 
   return c.html(`
@@ -17121,16 +17646,16 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-phone text-green-600 ml-1"></i>
                   رقم الهاتف *
                 </label>
-                <div class="flex items-center rounded-lg border border-gray-300 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent overflow-hidden">
+                <div class="flex items-center rounded-lg border border-gray-300 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent overflow-hidden${addPhoneLocked ? ' bg-gray-100' : ''}">
                   <span class="px-3 py-3 bg-gray-100 text-gray-700 border-l border-gray-300 font-semibold" dir="ltr">+966</span>
-                  <input type="tel" name="phone" required inputmode="numeric" maxlength="9" pattern="5[0-9]{8}" dir="rtl"
-                         class="w-full px-4 py-3 border-0 focus:ring-0 text-right placeholder:text-right"
+                  <input type="tel" name="phone" required inputmode="numeric" maxlength="9" pattern="5[0-9]{8}" dir="rtl"${addPhoneLocked ? ' disabled' : ''}
+                         class="w-full px-4 py-3 border-0 focus:ring-0 text-right placeholder:text-right${addPhoneLocked ? ' bg-gray-100 text-gray-500 cursor-not-allowed' : ''}"
                          placeholder="5xxxxxxxx"
                          value="${escapeHtml(prefillPhone)}"
                          oninput="this.value = this.value.replace(/[^0-9٠-٩۰-۹]/g, '').slice(0, 9); this.setCustomValidity('');"
                          oninvalid="this.setCustomValidity('يرجى إدخال 9 أرقام تبدأ بـ 5 (بدون +966)، الصيغة: 5XXXXXXXX')">
                 </div>
-                <p class="text-xs text-gray-500 mt-1">أدخل 9 أرقام فقط تبدأ بـ 5. سيتم الحفظ تلقائياً بصيغة <span dir="ltr">+966</span>.</p>
+                ${addPhoneLocked ? '' : '<p class="text-xs text-gray-500 mt-1">أدخل 9 أرقام فقط تبدأ بـ 5. سيتم الحفظ تلقائياً بصيغة <span dir="ltr">+966</span>.</p>'}
               </div>
             </div>
 
@@ -17152,7 +17677,8 @@ app.get('/admin/customers/add', async (c) => {
                 }
               </div>
             </div>
-            
+            ${addedDateSectionHtml}
+
             ${
               prefillEnrollmentSource
                 ? `
@@ -17198,7 +17724,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-envelope text-red-600 ml-1"></i>
                   البريد الإلكتروني
                 </label>
-                <input type="email" name="email" 
+                <input type="email" name="email" value="${prefillField('email')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="example@domain.com">
               </div>
@@ -17210,7 +17736,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-id-card text-purple-600 ml-1"></i>
                   الرقم الوطني (اختياري)
                 </label>
-                <input type="text" name="national_id" autocomplete="off"
+                <input type="text" name="national_id" autocomplete="off" value="${prefillField('national_id')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="1xxxxxxxxx">
                 <p class="text-xs text-gray-500 mt-1">
@@ -17357,7 +17883,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-building text-indigo-600 ml-1"></i>
                   اسم جهة العمل
                 </label>
-                <input type="text" name="employer_name" 
+                <input type="text" name="employer_name" value="${prefillField('employer_name')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="مثال: شركة أرامكو">
               </div>
@@ -17370,9 +17896,9 @@ app.get('/admin/customers/add', async (c) => {
                   نوع الوظيفة
                 </label>
                 <select name="job_type" id="job_type" class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent">
-                  <option value="civilian">مدني</option>
-                  <option value="military">عسكري</option>
-                  <option value="retired">متقاعد</option>
+                  <option value="civilian"${prefillJobType === 'civilian' ? ' selected' : ''}>مدني</option>
+                  <option value="military"${prefillJobType === 'military' ? ' selected' : ''}>عسكري</option>
+                  <option value="retired"${prefillJobType === 'retired' ? ' selected' : ''}>متقاعد</option>
                 </select>
               </div>
               <div>
@@ -17381,7 +17907,7 @@ app.get('/admin/customers/add', async (c) => {
                     <i class="fas fa-briefcase text-teal-600 ml-1"></i>
                     المسمى الوظيفي
                   </label>
-                  <input type="text" name="job_title" id="job_title_input"
+                  <input type="text" name="job_title" id="job_title_input" value="${prefillField('job_title')}"
                          class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                          placeholder="مثال: مهندس">
                 </div>
@@ -17508,7 +18034,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-map-marker-alt text-red-600 ml-1"></i>
                   المدينة
                 </label>
-                <input type="text" name="city" 
+                <input type="text" name="city" value="${prefillField('city')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="مثال: الرياض">
               </div>
@@ -17517,7 +18043,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-coins text-amber-600 ml-1"></i>
                   الراتب الأساسي
                 </label>
-                <input type="number" name="basic_salary" step="0.01" min="0"
+                <input type="number" name="basic_salary" step="0.01" min="0" value="${prefillNumber('basic_salary')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="مثال: 8000">
               </div>
@@ -17535,7 +18061,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-money-bill text-green-600 ml-1"></i>
                   الراتب الشهري *
                 </label>
-                <input type="number" name="monthly_salary" step="0.01" required
+                <input type="number" name="monthly_salary" step="0.01" required value="${prefillNumber('monthly_salary')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="10000.00">
               </div>
@@ -17545,7 +18071,7 @@ app.get('/admin/customers/add', async (c) => {
                   نوع منتج التمويل
                 </label>
                 ${renderCustomerProductTypeFieldHtml(
-                  null,
+                  prefillProductType,
                   'w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent'
                 )}
               </div>
@@ -17555,7 +18081,7 @@ app.get('/admin/customers/add', async (c) => {
                   نوع العقار
                 </label>
                 ${renderCustomerPropertyTypeFieldHtml(
-                  null,
+                  prefillPropertyType,
                   'w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent'
                 )}
               </div>
@@ -17564,7 +18090,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-user-shield text-emerald-600 ml-1"></i>
                   رقم مالك العقار
                 </label>
-                <input type="text" name="property_owner"
+                <input type="text" name="property_owner" value="${prefillField('property_owner')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="اسم مالك العقار">
               </div>
@@ -17573,7 +18099,7 @@ app.get('/admin/customers/add', async (c) => {
                   <i class="fas fa-building text-cyan-600 ml-1"></i>
                   رقم المكتب العقاري
                 </label>
-                <input type="text" name="real_estate_office"
+                <input type="text" name="real_estate_office" value="${prefillField('real_estate_office')}"
                        class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                        placeholder="اسم المكتب العقاري">
               </div>
@@ -17688,6 +18214,26 @@ app.get('/admin/customers/add', async (c) => {
             </div>
             
             ${bankAgentSectionHtml}
+
+            <input type="hidden" name="extra_fields_json" value="${escapeHtml(JSON.stringify(adExtraFields))}">
+            ${
+              prefillDateIso('date_of_birth') || prefillDateIso('work_start_date') || prefillMilitaryRank
+                ? `<script>
+              document.addEventListener('DOMContentLoaded', function () {
+                function setVal(id, v) {
+                  var el = document.getElementById(id);
+                  if (!el || !v) return;
+                  el.value = v;
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                setVal('date_of_birth_gregorian', ${safeJsonForHtml(prefillDateIso('date_of_birth'))});
+                setVal('work_start_date_gregorian', ${safeJsonForHtml(prefillDateIso('work_start_date'))});
+                setVal('military_rank_select', ${safeJsonForHtml(prefillMilitaryRank)});
+              });
+            </script>`
+                : ''
+            }
 
             <div class="flex gap-4 flex-wrap">
               <button type="submit" class="bg-green-600 hover:bg-green-700 text-white px-8 py-3 rounded-lg font-bold">
@@ -18374,6 +18920,7 @@ app.get('/admin/customers/add', async (c) => {
             dueClass: 'oblig-due',
             removeClass: 'oblig-remove',
             obligationTypeNamesJson: JSON.stringify(obligationTypeNames),
+            initialRowsJson: safeJsonForHtml(prefillObligationRows),
           })}
 
           form.addEventListener('submit', async function (event) {
@@ -19639,21 +20186,7 @@ app.get('/admin/banks', async (c) => {
     // Get tenant_id from query parameter or Authorization header
     let tenantId = c.req.query('tenant_id');
     
-    // If no tenant_id in query, try to get it from auth token
-    if (!tenantId) {
-      const authHeader = c.req.header('Authorization')
-      const cookieToken = c.req.header('Cookie')?.split('authToken=')[1]?.split(';')[0]
-      const token = authHeader?.replace('Bearer ', '') || cookieToken
-      if (token) {
-        try {
-          const decoded = atob(token)
-          const parts = decoded.split(':')
-              tenantId = parts[1] !== 'null' ? parts[1] : undefined
-        } catch (e) {
-          // Token parsing failed, continue without tenant_id
-        }
-      }
-    }
+    if (!tenantId) tenantId = (await getUserInfo(c)).tenantId?.toString()
     
     // Get tenant info
     let tenantInfo = null;
@@ -28101,6 +28634,14 @@ app.get('/admin/customers/:id', async (c) => {
       return c.html('<h1>غير مصرح بعرض هذا العميل</h1>', 403)
     }
     
+    let viewExtraPhones: Array<{ phone: string; label: string | null }> = []
+    try {
+      const ph = await c.env.DB.prepare('SELECT phone, label FROM customer_phones WHERE customer_id = ? ORDER BY id').bind(id).all()
+      viewExtraPhones = (ph.results || []) as typeof viewExtraPhones
+    } catch (_) {
+      /* table may not exist until migration 0162 is applied */
+    }
+
     return c.html(`
       <!DOCTYPE html>
       <html lang="ar" dir="rtl">
@@ -28138,7 +28679,12 @@ app.get('/admin/customers/:id', async (c) => {
                 <p class="text-sm text-gray-500 mb-1">رقم الهاتف</p>
                 <p class="text-xl font-bold text-gray-800">${(customer as any).phone || 'غير متوفر'}</p>
               </div>
-              
+              ${viewExtraPhones.length ? `
+              <div class="border-r-4 border-yellow-300 pr-4">
+                <p class="text-sm text-gray-500 mb-1">أرقام إضافية</p>
+                ${viewExtraPhones.map((p) => `<p class="text-lg font-bold text-gray-800"><span dir="ltr">+${escapeHtml(p.phone)}</span>${p.label ? ` <span class="text-xs font-normal text-gray-500">(${escapeHtml(p.label)})</span>` : ''}</p>`).join('')}
+              </div>` : ''}
+
               <div class="border-r-4 border-purple-500 pr-4">
                 <p class="text-sm text-gray-500 mb-1">البريد الإلكتروني</p>
                 <p class="text-xl font-bold text-gray-800">${(customer as any).email || 'غير متوفر'}</p>
@@ -28203,6 +28749,70 @@ app.get('/admin/customers/:id/edit', async (c) => {
     if (!(await canUserAccessCustomer(c.env.DB, userInfo, customer))) {
       return c.html('<h1>غير مصرح بتعديل هذا العميل</h1>', 403)
     }
+    const editPhoneLocked = !canEditCustomerPhone(userInfo.roleId)
+    let extraPhones: Array<{ id: number; phone: string; label: string | null }> = []
+    try {
+      const ph = await c.env.DB.prepare('SELECT id, phone, label FROM customer_phones WHERE customer_id = ? ORDER BY id').bind(id).all()
+      extraPhones = (ph.results || []) as typeof extraPhones
+    } catch (_) {
+      /* table may not exist until migration 0162 is applied */
+    }
+    const extraPhonesSectionHtml = `
+              <div class="border border-gray-200 rounded-lg p-4 bg-gray-50" id="extra-phones-box">
+                <label class="block text-sm font-bold text-gray-700 mb-2"><i class="fas fa-phone-alt text-yellow-600 ml-1"></i> أرقام إضافية للعميل</label>
+                <ul id="extra-phones-list" class="space-y-2 mb-3">
+                  ${extraPhones.map((p) => `
+                  <li class="flex items-center justify-between bg-white border rounded px-3 py-2" data-id="${p.id}">
+                    <span><span dir="ltr" class="font-semibold">+${escapeHtml(p.phone)}</span>${p.label ? ` <span class="text-xs text-gray-500">(${escapeHtml(p.label)})</span>` : ''}</span>
+                    ${editPhoneLocked ? '' : `<button type="button" class="text-red-600 text-sm extra-phone-del">حذف</button>`}
+                  </li>`).join('')}
+                </ul>
+                <div class="flex flex-wrap gap-2 items-center">
+                  <div class="flex items-center rounded-lg border border-gray-300 overflow-hidden bg-white">
+                    <span class="px-3 py-2 bg-gray-100 text-gray-700 border-l border-gray-300 font-semibold" dir="ltr">+966</span>
+                    <input type="tel" id="extra-phone-input" inputmode="numeric" maxlength="9" dir="rtl" placeholder="5xxxxxxxx" class="px-3 py-2 border-0 focus:ring-0 text-right w-36">
+                  </div>
+                  <input type="text" id="extra-phone-label" maxlength="60" placeholder="ملاحظة (مثال: رقم الزوجة)" class="px-3 py-2 border border-gray-300 rounded-lg flex-1 min-w-[10rem]">
+                  <button type="button" id="extra-phone-add" class="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg font-bold">إضافة رقم</button>
+                </div>
+                <p id="extra-phone-msg" class="text-xs mt-2 text-red-600"></p>
+              </div>
+              <script>
+              (function () {
+                var cid = ${JSON.stringify(String(id))};
+                var list = document.getElementById('extra-phones-list');
+                var input = document.getElementById('extra-phone-input');
+                var label = document.getElementById('extra-phone-label');
+                var msg = document.getElementById('extra-phone-msg');
+                var canDelete = ${editPhoneLocked ? 'false' : 'true'};
+                function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+                input.addEventListener('input', function () { input.value = input.value.replace(/[^0-9٠-٩۰-۹]/g, '').slice(0, 9); });
+                input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('extra-phone-add').click(); } });
+                document.getElementById('extra-phone-add').addEventListener('click', function () {
+                  msg.textContent = '';
+                  fetch('/api/customers/' + cid + '/phones', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: input.value, label: label.value }) })
+                    .then(function (r) { return r.json(); })
+                    .then(function (d) {
+                      if (!d.success) { msg.textContent = d.error || 'تعذر إضافة الرقم'; return; }
+                      var li = document.createElement('li');
+                      li.className = 'flex items-center justify-between bg-white border rounded px-3 py-2';
+                      li.setAttribute('data-id', d.phone.id);
+                      li.innerHTML = '<span><span dir="ltr" class="font-semibold">+' + esc(d.phone.phone) + '</span>' + (d.phone.label ? ' <span class="text-xs text-gray-500">(' + esc(d.phone.label) + ')</span>' : '') + '</span>' + (canDelete ? '<button type="button" class="text-red-600 text-sm extra-phone-del">حذف</button>' : '');
+                      list.appendChild(li);
+                      input.value = ''; label.value = '';
+                    })
+                    .catch(function () { msg.textContent = 'تعذر إضافة الرقم'; });
+                });
+                list.addEventListener('click', function (e) {
+                  var btn = e.target.closest('.extra-phone-del');
+                  if (!btn || !confirm('حذف هذا الرقم؟')) return;
+                  var li = btn.closest('li');
+                  fetch('/api/customers/' + cid + '/phones/' + li.getAttribute('data-id'), { method: 'DELETE' })
+                    .then(function (r) { return r.json(); })
+                    .then(function (d) { if (d.success) li.remove(); else msg.textContent = d.error || 'تعذر الحذف'; });
+                });
+              })();
+              </script>`
     const obligationsResult = await c.env.DB.prepare('SELECT * FROM customer_obligations WHERE customer_id = ? ORDER BY id').bind(id).all()
     const obligations = (obligationsResult.results || []) as Array<{ obligation_type?: string; total_amount?: number; monthly_installment?: number; due_date?: string | null }>
     const obligationTypeNames = await fetchObligationTypeNamesForTenant(c.env.DB, (customer as any).tenant_id ?? null)
@@ -28428,16 +29038,19 @@ app.get('/admin/customers/:id/edit', async (c) => {
                 </div>
                 <div>
                   <label class="block text-sm font-bold text-gray-700 mb-2">رقم الهاتف *</label>
-                  <div class="flex items-center rounded-lg border border-gray-300 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent overflow-hidden">
+                  <div class="flex items-center rounded-lg border border-gray-300 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent overflow-hidden${editPhoneLocked ? ' bg-gray-100' : ''}">
                     <span class="px-3 py-3 bg-gray-100 text-gray-700 border-l border-gray-300 font-semibold" dir="ltr">+966</span>
-                    <input type="tel" name="phone" value="${customerPhoneInputValue((customer as any).phone)}" required inputmode="numeric" maxlength="9" pattern="5[0-9]{8}" dir="rtl" class="w-full px-4 py-3 border-0 focus:ring-0 text-right placeholder:text-right"
+                    <input type="tel" name="phone" value="${customerPhoneInputValue((customer as any).phone)}"${editPhoneLocked ? ' disabled' : ''} required inputmode="numeric" maxlength="9" pattern="5[0-9]{8}" dir="rtl" class="w-full px-4 py-3 border-0 focus:ring-0 text-right placeholder:text-right${editPhoneLocked ? ' bg-gray-100 text-gray-500 cursor-not-allowed' : ''}"
                            placeholder="5xxxxxxxx"
                            oninput="this.value = this.value.replace(/[^0-9٠-٩۰-۹]/g, '').slice(0, 9); this.setCustomValidity('');"
                            oninvalid="this.setCustomValidity('يرجى إدخال 9 أرقام تبدأ بـ 5 (بدون +966)، الصيغة: 5XXXXXXXX')">
                   </div>
-                  <p class="text-xs text-gray-500 mt-1">أدخل 9 أرقام فقط تبدأ بـ 5. سيتم الحفظ تلقائياً بصيغة <span dir="ltr">+966</span>.</p>
+                  ${editPhoneLocked
+                    ? ''
+                    : '<p class="text-xs text-gray-500 mt-1">أدخل 9 أرقام فقط تبدأ بـ 5. سيتم الحفظ تلقائياً بصيغة <span dir="ltr">+966</span>.</p>'}
                 </div>
               </div>
+              ${extraPhonesSectionHtml}
               ${editCustomerLocationSectionHtml}
               ${editEnrollmentSourceSectionHtml}
               <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -29293,6 +29906,22 @@ app.get('/admin/customers/:id/report', async (c) => {
                   <p class="text-xl font-bold text-sky-600">${cust.property_type || 'غير محدد'}</p>
                 </div>
               </div>
+              ${(() => {
+                // Optional fields carried over from the ad (support, property price, category, ...).
+                try {
+                  const ex = JSON.parse(String((cust as any).extra_fields_json || '{}')) as Record<string, string>
+                  return FOLLOWUP_EXTRA_FIELDS.filter((f) => ex[f.key]).map((f) => `
+              <div class="flex items-start space-x-3 space-x-reverse">
+                <div class="bg-slate-100 p-3 rounded-lg">
+                  <i class="fas fa-circle-info text-slate-600 text-xl"></i>
+                </div>
+                <div class="min-w-0">
+                  <p class="text-sm text-gray-500">${f.label}</p>
+                  <p class="text-base font-bold text-slate-700 whitespace-pre-wrap break-words">${escapeHtml(String(ex[f.key]))}</p>
+                </div>
+              </div>`).join('')
+                } catch { return '' }
+              })()}
               
               <div class="flex items-start space-x-3 space-x-reverse">
                 <div class="bg-emerald-100 p-3 rounded-lg">
@@ -32652,6 +33281,9 @@ app.get('/admin/users/:id/edit', async (c) => {
         ? 'SELECT id, role_name, description FROM roles ORDER BY id'
         : 'SELECT id, role_name, description FROM roles WHERE id != 1 ORDER BY id'
     const roles = await c.env.DB.prepare(rolesQuery).all()
+    if (!(await canManageAccountants(c.env.DB, userInfo))) {
+      roles.results = roles.results.filter((r: any) => !isAccountantRole(r.id))
+    }
     
     // Get tenants only if current user is superadmin (role_id = 1)
     let tenants = { results: [] }
@@ -32853,6 +33485,7 @@ app.post('/admin/users/:id', async (c) => {
     }
     const requesterIsSuperAdmin = isSuperAdminUser(requester)
     
+    if (!requesterIsSuperAdmin && requester.roleId !== 2) return c.text('Forbidden', 403)
     const username = formData.get('username')
     const full_name = formData.get('full_name')
     const email = formData.get('email') || null
@@ -32914,6 +33547,18 @@ app.post('/admin/users/:id', async (c) => {
       finalTenantId != null && String(finalTenantId).trim() !== ''
         ? parseInt(String(finalTenantId), 10)
         : NaN
+
+    // Check the tenant the account is in now, and the one it is being moved to.
+    for (const targetTenantId of [(targetUser as any).tenant_id, finalTenantId]) {
+      const accountantError = await accountantUserWriteError(c.env.DB, requester, {
+        currentRoleId: (targetUser as any).role_id,
+        requestedRoleId,
+        targetTenantId,
+      })
+      if (accountantError) {
+        return c.html(`<h1>غير مسموح</h1><p>${accountantError}</p>`, 403 as any)
+      }
+    }
 
     let assigned_bank_id: number | null = null
     if (requestedRoleId === 5 || requestedRoleId === 6) {
@@ -33025,13 +33670,26 @@ app.get('/admin/users/:id/delete', async (c) => {
     const id = c.req.param('id')
     
     // Get user data first
-    const { results } = await c.env.DB.prepare('SELECT id, username, full_name FROM users WHERE id = ?').bind(id).all()
+    const { results } = await c.env.DB.prepare('SELECT id, username, full_name, role_id, tenant_id FROM users WHERE id = ?').bind(id).all()
     
     if (!results || results.length === 0) {
       return c.html('<h1>المستخدم غير موجود</h1>')
     }
     
     const user = results[0]
+
+    const requester = await getUserInfo(c)
+    if (!isSuperAdminUser(requester) && (requester.roleId !== 2 || !requester.tenantId ||
+        requester.tenantId !== user.tenant_id || normalizeRoleId(user.role_id) === 1)) {
+      return c.text('Forbidden', 403)
+    }
+    const accountantError = await accountantUserWriteError(c.env.DB, requester, {
+      currentRoleId: user.role_id,
+      targetTenantId: user.tenant_id,
+    })
+    if (accountantError) {
+      return c.html(`<h1>غير مسموح</h1><p>${accountantError}</p>`, 403 as any)
+    }
     
     // Delete user
     await c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id).run()
@@ -33123,6 +33781,9 @@ app.get('/admin/users-new', async (c) => {
         ? 'SELECT id, role_name, description FROM roles ORDER BY id'
         : 'SELECT id, role_name, description FROM roles WHERE id != 1 ORDER BY id'
     const roles = await c.env.DB.prepare(rolesQuery).all()
+    if (!(await canManageAccountants(c.env.DB, userInfo))) {
+      roles.results = roles.results.filter((r: any) => !isAccountantRole(r.id))
+    }
     const tenants = tenantParams.length > 0
       ? await c.env.DB.prepare(tenantsQuery).bind(...tenantParams).all()
       : await c.env.DB.prepare(tenantsQuery).all()
@@ -34592,15 +35253,16 @@ app.put('/api/hr/salaries/:id/approve', async (c) => {
   try {
     const userInfo = await getUserInfo(c)
     const r = normalizeRoleId(userInfo.roleId)
-    if (r !== 1 && r !== 2) return c.json({ success: false, error: 'Forbidden' }, 403)
+    if (!userInfo.userId || (r !== 1 && (r !== 2 || !userInfo.tenantId))) return c.json({ success: false, error: 'Forbidden' }, 403)
     const id = c.req.param('id');
     
-    await c.env.DB.prepare(`
+    const result = await c.env.DB.prepare(`
       UPDATE hr_salaries 
       SET payment_status = 'approved'
-      WHERE id = ?
-    `).bind(id).run();
+      WHERE id = ? AND (? = 1 OR tenant_id = ?) AND payment_status IN ('pending', 'approved')
+    `).bind(id, r, userInfo.tenantId).run();
     
+    if (!result.meta.changes) return c.json({ success: false, error: 'Salary not found or status does not allow this action' }, 409)
     return c.json({ success: true });
   } catch (error: any) {
     console.error('Error approving salary:', error);
@@ -34613,15 +35275,16 @@ app.put('/api/hr/salaries/:id/pay', async (c) => {
   try {
     const userInfo = await getUserInfo(c)
     const r = normalizeRoleId(userInfo.roleId)
-    if (r !== 1 && r !== 2) return c.json({ success: false, error: 'Forbidden' }, 403)
+    if (!userInfo.userId || (r !== 1 && (r !== 2 || !userInfo.tenantId))) return c.json({ success: false, error: 'Forbidden' }, 403)
     const id = c.req.param('id');
     
-    await c.env.DB.prepare(`
+    const result = await c.env.DB.prepare(`
       UPDATE hr_salaries 
-      SET payment_status = 'paid', payment_date = date('now')
-      WHERE id = ?
-    `).bind(id).run();
+      SET payment_status = 'paid', payment_date = COALESCE(payment_date, date('now', '+3 hours'))
+      WHERE id = ? AND (? = 1 OR tenant_id = ?) AND payment_status IN ('pending', 'approved', 'paid')
+    `).bind(id, r, userInfo.tenantId).run();
     
+    if (!result.meta.changes) return c.json({ success: false, error: 'Salary not found or status does not allow this action' }, 409)
     return c.json({ success: true });
   } catch (error: any) {
     console.error('Error paying salary:', error);
@@ -34634,8 +35297,19 @@ app.delete('/api/hr/salaries/:id', async (c) => {
   try {
     const id = c.req.param('id');
     
-    await c.env.DB.prepare('DELETE FROM hr_salaries WHERE id = ?').bind(id).run();
-    
+    const userInfo = await getUserInfo(c)
+    const roleId = normalizeRoleId(userInfo.roleId)
+    if (!userInfo.userId || (roleId !== 1 && (roleId !== 2 || !userInfo.tenantId))) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
+    const result = await c.env.DB.prepare(`
+      DELETE FROM hr_salaries WHERE id = ? AND (? = 1 OR tenant_id = ?)
+        AND NOT EXISTS (
+          SELECT 1 FROM acc_salary_payments p WHERE p.salary_id = hr_salaries.id
+        )
+    `).bind(id, roleId, userInfo.tenantId).run()
+
+    if (!result.meta.changes) return c.json({ success: false, error: 'Salary not found or status does not allow this action' }, 409)
     return c.json({ success: true });
   } catch (error: any) {
     console.error('Error deleting salary:', error);
@@ -39045,15 +39719,15 @@ app.get('/api/follow-ups', async (c) => {
       followupIdFilter
         ? ''
         : linkFilter === 'company'
-          ? ` AND (f.affiliate_path_segment IS NULL OR TRIM(f.affiliate_path_segment) = '') AND COALESCE(f.source_slug, '') <> 'csv' `
+          ? ` AND (f.affiliate_path_segment IS NULL OR TRIM(f.affiliate_path_segment) = '') AND COALESCE(f.source_slug, '') NOT IN ('csv', 'manual') `
           : linkFilter === 'affiliate'
             ? ` AND (f.affiliate_path_segment IS NOT NULL AND TRIM(f.affiliate_path_segment) <> '') `
             : linkFilter === 'imports'
-              ? ` AND COALESCE(f.source_slug, '') = 'csv' `
+              ? ` AND COALESCE(f.source_slug, '') IN ('csv', 'manual') `
               : linkFilter === 'affiliate-path'
                 ? ` AND f.affiliate_path_segment = ? `
                 : linkFilter === 'import-label'
-                  ? ` AND COALESCE(f.source_slug, '') = 'csv' AND f.affiliate_label = ? `
+                  ? ` AND COALESCE(f.source_slug, '') IN ('csv', 'manual') AND f.affiliate_label = ? `
                   : ''
 
     const priorityClause =
@@ -39498,11 +40172,19 @@ app.post('/api/follow-ups/:id/tasks', async (c) => {
 
 app.get('/api/follow-ups/sample-csv', async (c) => {
   try {
-    const header = ['الاسم', 'الهاتف', 'عنوان المهمة', 'الأولوية', 'موعد المهمة']
+    // New optional customer-form columns are appended after the original five.
+    const header = [
+      'الاسم', 'الهاتف', 'عنوان المهمة', 'الأولوية', 'موعد المهمة',
+      'البريد الإلكتروني', 'الرقم الوطني', 'المدينة', 'جهة العمل', 'المسمى الوظيفي',
+      'الراتب الأساسي', 'الراتب الشهري', 'مالك العقار', 'المكتب العقاري',
+      'نوع الوظيفة', 'نوع المنتج', 'نوع العقار', 'بنك الراتب',
+    ]
     const rows = [
-      ['محمد أحمد', '512345678', 'اتصال أول', 'regular', '2026-08-01 10:00'],
-      ['سارة علي', '501234567', '', '', ''],
-      ['', '555555555', 'مراجعة عرض', 'important', '2026-08-05 14:30'],
+      ['محمد أحمد', '512345678', 'اتصال أول', 'regular', '2026-08-01 10:00',
+        'user@example.com', '1234567890', 'الرياض', 'شركة أرامكو', 'مهندس', '8000', '10000', '', '',
+        'مدني', 'شراء عقار', 'فيلا', ''],
+      ['سارة علي', '501234567', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', ''],
+      ['', '555555555', 'مراجعة عرض', 'important', '2026-08-05 14:30', '', '', '', '', '', '', '', '', '', '', '', '', ''],
     ]
     const xml = buildSpreadsheetML([header, ...rows], 'متابعات')
     return spreadsheetMLAttachmentResponse(xml, 'follow_ups_sample.xls')
@@ -39516,7 +40198,7 @@ app.get('/api/follow-ups/import/assign-options', async (c) => {
   try {
     const userInfo = await getUserInfo(c)
     if (!userInfo.userId) return c.json({ success: false, error: 'غير مصرح' }, 401)
-    if (!canAccessMarketingModule(userInfo.roleId)) return c.json({ success: false, error: 'Forbidden' }, 403)
+    if (!canUseFollowupAddForm(userInfo.roleId)) return c.json({ success: false, error: 'Forbidden' }, 403)
 
     let tenantId: number | null = userInfo.tenantId != null ? Number(userInfo.tenantId) : null
     if (!tenantId && userInfo.roleId === 1) {
@@ -39536,7 +40218,15 @@ app.get('/api/follow-ups/import/assign-options', async (c) => {
       `SELECT id, name FROM tenant_locations WHERE tenant_id = ? AND is_active = 1 ORDER BY name`
     ).bind(tenantId).all<{ id: number; name: string }>()
 
-    return c.json({ success: true, available_staff, branches: branches || [] })
+    let banks: { id: number; bank_name: string }[] = []
+    try {
+      const { results: bankRows } = await c.env.DB.prepare(
+        `SELECT id, bank_name FROM banks WHERE tenant_id = ? AND is_active = 1 ORDER BY bank_name`
+      ).bind(tenantId).all<{ id: number; bank_name: string }>()
+      banks = (bankRows || []) as { id: number; bank_name: string }[]
+    } catch { /* banks optional */ }
+
+    return c.json({ success: true, available_staff, branches: branches || [], banks })
   } catch (error: any) {
     return c.json({ success: false, error: error?.message || 'Server error' }, 500)
   }
@@ -39745,6 +40435,17 @@ app.post('/api/follow-ups/import-csv', async (c) => {
     const skipped: { row: number; phone: string; reason: 'existing_customer' | 'existing_followup' | 'duplicate_in_file' }[] = []
     const seenPhonesInBatch = new Set<string>()
     const notifiedPhonesInBatch = new Set<string>()
+    let csvTenantBanksByKey: Map<string, number> | null = null  // loaded lazily for salary bank matching
+
+    // Diagnostics: capture phones exactly as received so rounded/mangled values can be traced to their origin.
+    let suspiciousPhoneCount = 0
+    console.log('[followups-import] received', JSON.stringify({
+      tenant_id,
+      user_id: userInfo.userId,
+      rows: incoming.length,
+      source_label: sourceLabel,
+      sample: incoming.slice(0, 5).map((r: any) => ({ name: r?.name, phone: r?.phone, phone_type: typeof r?.phone })),
+    }))
 
     for (let i = 0; i < incoming.length; i++) {
       const row = incoming[i] || {}
@@ -39754,6 +40455,12 @@ app.post('/api/follow-ups/import-csv', async (c) => {
         if (!rawPhone) {
           errors.push({ row: rowNum, phone: '', reason: 'phone is required' })
           continue
+        }
+        if (typeof row.phone !== 'string' || /[^\d\s+()-]/.test(rawPhone) || /0{6}$/.test(rawPhone)) {
+          suspiciousPhoneCount++
+          console.warn('[followups-import] suspicious phone', JSON.stringify({
+            tenant_id, row: rowNum, name: row.name, raw_phone: row.phone, raw_type: typeof row.phone,
+          }))
         }
         const normalizedPhoneResult = normalizeCustomerPhoneForStorage(rawPhone)
         if (!normalizedPhoneResult.normalized) {
@@ -39844,17 +40551,57 @@ app.post('/api/follow-ups/import-csv', async (c) => {
         // Keep source label as the contact message when the file had no custom title.
         const customerMessage = rawTaskTitle || sourceLabel
 
+        // Optional customer-form columns → stored as JSON, used to prefill the enrollment form.
+        const csvCustomerPrefill: Record<string, string> = {}
+        for (const key of FOLLOWUP_CSV_PREFILL_KEYS) {
+          const v = String(row[key] ?? '').trim().slice(0, 200)
+          if (!v) continue
+          if (key === 'basic_salary' || key === 'monthly_salary') {
+            const n = parseFloat(v.replace(/[,\s]/g, ''))
+            if (Number.isFinite(n) && n >= 0) csvCustomerPrefill[key] = String(n)
+          } else {
+            csvCustomerPrefill[key] = v
+          }
+        }
+        // Dropdown fields: keep a value only when it matches an option; otherwise it is ignored.
+        const csvJobType = matchCustomerJobTypeOption(row.job_type)
+        if (csvJobType) csvCustomerPrefill.job_type = csvJobType
+        const csvProductType = matchDropdownOption(row.product_type, CUSTOMER_PRODUCT_TYPE_OPTIONS)
+        if (csvProductType) csvCustomerPrefill.product_type = csvProductType
+        const csvPropertyType = matchDropdownOption(row.property_type, CUSTOMER_PROPERTY_TYPE_OPTIONS)
+        if (csvPropertyType) csvCustomerPrefill.property_type = csvPropertyType
+        const csvBankKey = dropdownMatchKey(row.salary_bank)
+        if (csvBankKey) {
+          if (!csvTenantBanksByKey) {
+            csvTenantBanksByKey = new Map()
+            try {
+              const { results: bankRows } = await c.env.DB.prepare(
+                `SELECT id, bank_name FROM banks WHERE tenant_id = ? AND is_active = 1`
+              ).bind(tenant_id).all<{ id: number; bank_name: string }>()
+              for (const b of (bankRows || []) as { id: number; bank_name: string }[]) {
+                csvTenantBanksByKey.set(dropdownMatchKey(b.bank_name), b.id)
+              }
+            } catch { /* banks unavailable → salary bank ignored */ }
+          }
+          const bankId = csvTenantBanksByKey.get(csvBankKey)
+          if (bankId) csvCustomerPrefill.salary_bank_id = String(bankId)
+        }
+        const customFieldsDataJson = Object.keys(csvCustomerPrefill).length
+          ? JSON.stringify({ customer_prefill: csvCustomerPrefill })
+          : null
+
         const followupResult = await c.env.DB.prepare(`
           INSERT INTO company_contact_followups (
             tenant_id, customer_name, customer_phone, customer_message, source_slug,
             affiliate_path_segment, affiliate_label, location_id, custom_fields_data
-          ) VALUES (?, ?, ?, ?, 'csv', NULL, ?, NULL, NULL)
+          ) VALUES (?, ?, ?, ?, 'csv', NULL, ?, NULL, ?)
         `).bind(
           tenant_id,
           name || 'غير مسمى',
           phone,
           customerMessage,
           sourceLabel,
+          customFieldsDataJson,
         ).run() as { meta?: { last_row_id?: number } }
 
         const followupId = Number(followupResult?.meta?.last_row_id || 0)
@@ -39863,6 +40610,9 @@ app.post('/api/follow-ups/import-csv', async (c) => {
           continue
         }
         followupsCreated++
+        if (rawPhone !== phone.replace(/^966/, '') && rawPhone !== `0${phone.slice(3)}` && rawPhone !== phone) {
+          console.log('[followups-import] stored', JSON.stringify({ tenant_id, followup_id: followupId, row: rowNum, raw_phone: rawPhone, stored_phone: phone }))
+        }
 
         // Always create a task (default title above). Missing/unreadable schedule → 5 days from now.
         const fiveDaysFromNow = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString()
@@ -39918,6 +40668,9 @@ app.post('/api/follow-ups/import-csv', async (c) => {
       }
     }
 
+    console.log('[followups-import] done', JSON.stringify({
+      tenant_id, rows: incoming.length, followups_created: followupsCreated, errors: errors.length, suspicious_phones: suspiciousPhoneCount,
+    }))
     return c.json({
       success: true,
       followups_created: followupsCreated,
@@ -39930,6 +40683,178 @@ app.post('/api/follow-ups/import-csv', async (c) => {
       skipped: skipped.length ? skipped : undefined,
       errors: errors.length ? errors : undefined,
     })
+  } catch (error: any) {
+    return c.json({ success: false, error: error?.message || 'Server error' }, 500)
+  }
+})
+
+/** Admin edit of any ad: name, phone and the optional customer-form details. */
+app.patch('/api/follow-ups/:id/details', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId) return c.json({ success: false, error: 'غير مصرح' }, 401)
+    if (!canAccessMarketingModule(userInfo.roleId)) return c.json({ success: false, error: 'Forbidden' }, 403)
+
+    const followupId = parseInt(c.req.param('id'), 10)
+    if (!Number.isFinite(followupId) || followupId <= 0) {
+      return c.json({ success: false, error: 'Invalid follow-up id' }, 400)
+    }
+    const followup = await c.env.DB.prepare(
+      `SELECT id, tenant_id, customer_phone, custom_fields_data FROM company_contact_followups WHERE id = ? LIMIT 1`
+    ).bind(followupId).first<{ id: number; tenant_id: number; customer_phone: string; custom_fields_data: string | null }>()
+    if (!followup?.id) return c.json({ success: false, error: 'Follow-up not found' }, 404)
+    if (userInfo.roleId !== 1 && followup.tenant_id !== userInfo.tenantId) {
+      return c.json({ success: false, error: 'Forbidden' }, 403)
+    }
+
+    const body = await c.req.json().catch(() => null) as any
+    const phoneResult = normalizeCustomerPhoneForStorage(String(body?.phone ?? '').trim())
+    if (!phoneResult.normalized) {
+      return c.json({ success: false, error: phoneResult.error || 'رقم الجوال غير صحيح' }, 400)
+    }
+    const phone = phoneResult.normalized
+    const name = String(body?.name ?? '').trim().slice(0, 200) || 'غير مسمى'
+
+    if (phone !== followup.customer_phone) {
+      const dupCustomer = await c.env.DB.prepare(
+        `SELECT id, full_name FROM customers WHERE phone = ? AND tenant_id = ? LIMIT 1`
+      ).bind(phone, followup.tenant_id).first<{ id: number; full_name: string | null }>()
+      if (dupCustomer) {
+        return c.json({ success: false, error: `الرقم مسجل مسبقاً كعميل: ${dupCustomer.full_name || '#' + dupCustomer.id}` }, 409)
+      }
+      const dupFollowup = await c.env.DB.prepare(
+        `SELECT id, customer_name FROM company_contact_followups WHERE customer_phone = ? AND tenant_id = ? AND id <> ? LIMIT 1`
+      ).bind(phone, followup.tenant_id, followupId).first<{ id: number; customer_name: string | null }>()
+      if (dupFollowup) {
+        return c.json({ success: false, error: `يوجد متابعة بنفس الرقم: ${dupFollowup.customer_name || '#' + dupFollowup.id}` }, 409)
+      }
+    }
+
+    const details = await parseFollowupDetailsInput(c.env.DB, followup.tenant_id, body)
+    const merged = mergeFollowupCustomFields(followup.custom_fields_data, details)
+    await c.env.DB.prepare(
+      `UPDATE company_contact_followups SET customer_name = ?, customer_phone = ?, custom_fields_data = ? WHERE id = ?`
+    ).bind(name, phone, merged, followupId).run()
+
+    return c.json({ success: true })
+  } catch (error: any) {
+    return c.json({ success: false, error: error?.message || 'Server error' }, 500)
+  }
+})
+
+/** Manually create a single follow-up + its first task. assign_mode: 'auto' (tenant cursor) | 'user' | 'none'. */
+app.post('/api/follow-ups/manual', async (c) => {
+  try {
+    const userInfo = await getUserInfo(c)
+    if (!userInfo.userId) return c.json({ success: false, error: 'غير مصرح' }, 401)
+    if (!canUseFollowupAddForm(userInfo.roleId)) return c.json({ success: false, error: 'Forbidden' }, 403)
+
+    const body = await c.req.json().catch(() => null) as any
+    const normalizedPhoneResult = normalizeCustomerPhoneForStorage(String(body?.phone ?? '').trim())
+    if (!normalizedPhoneResult.normalized) {
+      return c.json({ success: false, error: normalizedPhoneResult.error || 'رقم الجوال غير صحيح' }, 400)
+    }
+    const phone = normalizedPhoneResult.normalized
+    const name = String(body?.name ?? '').trim().slice(0, 200)
+    const sourceLabel = String(body?.source_label ?? '').trim().slice(0, 200) || 'يدوي'
+    const taskTitle = String(body?.task_title ?? '').trim().slice(0, 500) || 'متابعة العروض'
+    const priority = String(body?.priority ?? '').trim() === 'important' ? 'important' : 'regular'
+    const scheduledRaw = String(body?.scheduled_at ?? '').trim()
+    const scheduledAt =
+      scheduledRaw && !Number.isNaN(new Date(scheduledRaw).getTime())
+        ? scheduledRaw
+        : new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString()
+
+    let tenant_id: number | null = userInfo.tenantId != null ? Number(userInfo.tenantId) : null
+    if (!tenant_id && userInfo.roleId === 1) {
+      const tidFromBody = Number.parseInt(String(body?.tenant_id ?? ''), 10)
+      if (!Number.isNaN(tidFromBody) && tidFromBody > 0) tenant_id = tidFromBody
+    }
+    if (!tenant_id) {
+      const defaultTenant = await c.env.DB.prepare(
+        `SELECT id FROM tenants WHERE status = 'active' ORDER BY id LIMIT 1`
+      ).first<{ id: number }>()
+      if (defaultTenant?.id) tenant_id = defaultTenant.id
+    }
+    if (!tenant_id) return c.json({ success: false, error: 'يجب تحديد الشركة' }, 400)
+
+    // Optional customer-form fields → custom_fields_data (customer_prefill / extra_fields / obligations).
+    const details = await parseFollowupDetailsInput(c.env.DB, tenant_id, body)
+    const customFieldsDataJson = mergeFollowupCustomFields(null, details)
+
+    // Same duplicate rules as the CSV import.
+    const existingCustomer = await c.env.DB.prepare(
+      `SELECT id, full_name FROM customers WHERE phone = ? AND tenant_id = ? LIMIT 1`
+    ).bind(phone, tenant_id).first<{ id: number; full_name: string | null }>()
+    if (existingCustomer) {
+      return c.json({ success: false, code: 'EXISTING_CUSTOMER', error: `الرقم مسجل مسبقاً كعميل: ${existingCustomer.full_name || '#' + existingCustomer.id}` }, 409)
+    }
+    const existingFollowup = await c.env.DB.prepare(
+      `SELECT id, customer_name FROM company_contact_followups WHERE customer_phone = ? AND tenant_id = ? LIMIT 1`
+    ).bind(phone, tenant_id).first<{ id: number; customer_name: string | null }>()
+    if (existingFollowup) {
+      return c.json({ success: false, code: 'EXISTING_FOLLOWUP', error: `يوجد متابعة بنفس الرقم: ${existingFollowup.customer_name || '#' + existingFollowup.id}` }, 409)
+    }
+
+    const assignMode = String(body?.assign_mode ?? 'none')
+    let assignedUserId: number | null = null
+    let advanceCursor = false
+    if (assignMode === 'user') {
+      const uid = Number.parseInt(String(body?.assigned_user_id ?? ''), 10)
+      const staff = await listFollowupAssignableStaff(c.env.DB, tenant_id)
+      if (!staff.some((u) => u.id === uid)) {
+        return c.json({ success: false, error: 'الموظف المختار غير صالح' }, 400)
+      }
+      assignedUserId = uid
+    } else if (assignMode === 'auto') {
+      const staff = await listFollowupAssignableStaff(c.env.DB, tenant_id)
+      const pool = staff.map((u) => u.id)
+      const stateRow = await c.env.DB.prepare(
+        `SELECT last_auto_assigned_user_id FROM tenant_followup_auto_assign_state WHERE tenant_id = ? LIMIT 1`
+      ).bind(tenant_id).first<{ last_auto_assigned_user_id: number | null }>()
+      assignedUserId = pickNextInPool(pool, new Set(pool), stateRow?.last_auto_assigned_user_id ?? null)
+      advanceCursor = assignedUserId != null
+    }
+
+    const followupResult = await c.env.DB.prepare(`
+      INSERT INTO company_contact_followups (
+        tenant_id, customer_name, customer_phone, customer_message, source_slug,
+        affiliate_path_segment, affiliate_label, location_id, custom_fields_data
+      ) VALUES (?, ?, ?, ?, 'manual', NULL, ?, NULL, ?)
+    `).bind(tenant_id, name || 'غير مسمى', phone, taskTitle, sourceLabel, customFieldsDataJson).run() as { meta?: { last_row_id?: number } }
+    const followupId = Number(followupResult?.meta?.last_row_id || 0)
+    if (!followupId) return c.json({ success: false, error: 'تعذر إنشاء المتابعة' }, 500)
+
+    await c.env.DB.prepare(`
+      INSERT INTO company_contact_followup_tasks
+        (followup_id, tenant_id, task_title, scheduled_at_gregorian, scheduled_at_hijri,
+         assigned_user_id, priority, created_by_user_id)
+      VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
+    `).bind(followupId, tenant_id, taskTitle, scheduledAt, assignedUserId, priority, userInfo.userId).run()
+
+    if (advanceCursor && assignedUserId != null) {
+      await c.env.DB.prepare(`
+        INSERT INTO tenant_followup_auto_assign_state (tenant_id, last_auto_assigned_user_id, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(tenant_id) DO UPDATE SET
+          last_auto_assigned_user_id = excluded.last_auto_assigned_user_id,
+          updated_at = CURRENT_TIMESTAMP
+      `).bind(tenant_id, assignedUserId).run()
+    }
+
+    // Optional backdated "added" date (YYYY-MM-DD, not in the future); keeps current time-of-day.
+    const addedDate = String(body?.added_date ?? '').trim()
+    if (
+      /^\d{4}-\d{2}-\d{2}$/.test(addedDate) &&
+      !Number.isNaN(Date.parse(addedDate)) &&
+      addedDate <= new Date().toISOString().slice(0, 10)
+    ) {
+      await c.env.DB.prepare(
+        `UPDATE company_contact_followups SET created_at = ? || ' ' || strftime('%H:%M:%S', 'now') WHERE id = ?`
+      ).bind(addedDate, followupId).run()
+    }
+
+    return c.json({ success: true, followup_id: followupId, assigned_user_id: assignedUserId })
   } catch (error: any) {
     return c.json({ success: false, error: error?.message || 'Server error' }, 500)
   }
@@ -40158,7 +41083,7 @@ app.get('/api/my-followup-tasks', async (c) => {
              ${withRating ? 't.rating, t.rating_note,' : ''}
              f.customer_name, f.customer_phone, f.customer_message, f.source_slug,
              f.affiliate_path_segment, f.affiliate_label, f.created_at AS followup_created_at,
-             f.archive_reason, f.no_response_at,
+             f.archive_reason, f.no_response_at, f.custom_fields_data,
              tn.company_name,
              pr_out.id AS outgoing_pass_request_id,
              pr_out.to_user_id AS outgoing_pass_to_user_id,
@@ -41876,6 +42801,15 @@ app.get('/admin/my-tasks', async (c) => {
               '&enrollment_source=affiliate' +
               '&affiliate_label=' + encodeURIComponent(enrollSourceLabel);
           }
+          try {
+            var cfd = task.custom_fields_data ? JSON.parse(task.custom_fields_data) : null;
+            var pre = cfd && cfd.customer_prefill;
+            if (pre) {
+              Object.keys(pre).forEach(function(k) {
+                if (pre[k]) enrollHref += '&' + encodeURIComponent(k) + '=' + encodeURIComponent(String(pre[k]));
+              });
+            }
+          } catch (_) {}
           return enrollHref;
         }
 
@@ -41908,6 +42842,8 @@ app.get('/admin/my-tasks', async (c) => {
           }
           applySearchFilter();
         }
+
+        ${FOLLOWUP_DETAILS_CLIENT_SCRIPT}
 
         function renderTaskList(tasks) {
           if (tasksViewMode === 'rows') {
@@ -41959,6 +42895,12 @@ app.get('/admin/my-tasks', async (c) => {
                   '<span class="font-semibold text-gray-500"><i class="fas fa-comment ml-1 text-gray-400"></i>رسالة العميل:</span> ' +
                   '<span class="whitespace-pre-wrap break-words">' + escapeHtml(task.customer_message) + '</span>' +
                 '</div>'
+              );
+            }
+            var detailsGrid = followupDetailsGridHtml(task, false);
+            if (detailsGrid) {
+              expandParts.push(
+                '<div><div class="text-xs font-semibold text-gray-500"><i class="fas fa-id-card ml-1 text-gray-400"></i>تفاصيل العميل:</div>' + detailsGrid + '</div>'
               );
             }
             if (task.employee_note_text) {
@@ -42138,6 +43080,7 @@ app.get('/admin/my-tasks', async (c) => {
                   (task.scheduled_at_hijri ? ' <span class="text-gray-400">|</span> ' + escapeHtml(task.scheduled_at_hijri) : '') + '</div>' +
                 '<div class="text-gray-400">طلب متابعة رقم #' + escapeHtml(String(task.followup_id)) + ' · ' + formatDate(task.created_at) + '</div>' +
               '</div>' +
+              followupDetailsHtml(task) +
               historyBlock +
               passBlock +
               actionBtn;
@@ -43622,6 +44565,235 @@ app.get('/api/link-stats', async (c) => {
   } catch (error: any) {
     return c.json({ success: false, error: error?.message || 'Server error' }, 500)
   }
+})
+
+// ── Source report: ads (follow-ups) and customers joined on the normalized source label ──
+const SOURCE_REPORT_ADS_LABEL_SQL =
+  `COALESCE(NULLIF(TRIM(f.affiliate_label), ''), NULLIF(TRIM(f.affiliate_path_segment), ''), '${CONTACT_COMPANY_LINK_SOURCE_LABEL}')`
+const SOURCE_REPORT_CUSTOMER_LABEL_SQL =
+  `COALESCE(NULLIF(TRIM(cu.enrollment_source_label), ''), CASE cu.enrollment_source WHEN 'calculator' THEN 'الحاسبة' WHEN 'manual' THEN 'يدوي' ELSE '(غير محدد)' END)`
+
+function normalizeSourceKey(label: unknown): string {
+  return String(label ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+async function resolveSourceReportTenant(c: any): Promise<{ error: Response } | { tenantId: number; from: string | null; to: string | null }> {
+  const userInfo = await getUserInfo(c)
+  if (!userInfo.userId) return { error: c.json({ success: false, error: 'Unauthorized' }, 401) }
+  if (userInfo.roleId !== 1 && userInfo.roleId !== 2) return { error: c.json({ success: false, error: 'Forbidden' }, 403) }
+  const requestedTenantId = parseInt(String(c.req.query('tenant_id') ?? ''), 10)
+  const tenantId = userInfo.roleId === 1 ? requestedTenantId : userInfo.tenantId
+  if (!tenantId || !Number.isFinite(tenantId)) return { error: c.json({ success: false, error: 'tenant_id مطلوب' }, 400) }
+  const from = /^\d{4}-\d{2}-\d{2}$/.test(String(c.req.query('from') ?? '')) ? String(c.req.query('from')) : null
+  const to = /^\d{4}-\d{2}-\d{2}$/.test(String(c.req.query('to') ?? '')) ? String(c.req.query('to')) : null
+  return { tenantId, from, to }
+}
+
+app.get('/api/source-report', async (c) => {
+  try {
+    const ctx = await resolveSourceReportTenant(c)
+    if ('error' in ctx) return ctx.error
+    const { tenantId, from, to } = ctx
+    const adsDate = `${from ? ' AND date(f.created_at) >= ?' : ''}${to ? ' AND date(f.created_at) <= ?' : ''}`
+    const custDate = `${from ? ' AND date(cu.created_at) >= ?' : ''}${to ? ' AND date(cu.created_at) <= ?' : ''}`
+    const dateParams = [from, to].filter(Boolean) as string[]
+
+    const adsRes = await c.env.DB.prepare(`
+      SELECT ${SOURCE_REPORT_ADS_LABEL_SQL} AS label, COUNT(*) AS n
+      FROM company_contact_followups f
+      WHERE f.tenant_id = ?${adsDate}
+      GROUP BY 1
+    `).bind(tenantId, ...dateParams).all<{ label: string; n: number }>()
+    const custRes = await c.env.DB.prepare(`
+      SELECT ${SOURCE_REPORT_CUSTOMER_LABEL_SQL} AS label, COUNT(*) AS n
+      FROM customers cu
+      WHERE cu.tenant_id = ?${custDate}
+      GROUP BY 1
+    `).bind(tenantId, ...dateParams).all<{ label: string; n: number }>()
+
+    type Src = { key: string; variants: Map<string, number>; ads: number; customers: number }
+    const byKey = new Map<string, Src>()
+    const add = (rows: { label: string; n: number }[], side: 'ads' | 'customers') => {
+      for (const r of rows) {
+        const raw = String(r.label ?? '')
+        const key = normalizeSourceKey(raw)
+        if (!key) continue
+        let s = byKey.get(key)
+        if (!s) { s = { key, variants: new Map(), ads: 0, customers: 0 }; byKey.set(key, s) }
+        const n = Number(r.n) || 0
+        s[side] += n
+        s.variants.set(raw, (s.variants.get(raw) || 0) + n)
+      }
+    }
+    add((adsRes.results || []) as any[], 'ads')
+    add((custRes.results || []) as any[], 'customers')
+
+    const sources = [...byKey.values()]
+      .map((s) => {
+        const variants = [...s.variants.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v)
+        return {
+          key: s.key,
+          label: variants[0].replace(/\s+/g, ' ').trim(),
+          variants,
+          ads: s.ads,
+          customers: s.customers,
+          ratio: s.ads ? Math.round((s.customers / s.ads) * 1000) / 10 : null,
+        }
+      })
+      .sort((a, b) => b.ads + b.customers - (a.ads + a.customers))
+
+    return c.json({ success: true, sources })
+  } catch (error: any) {
+    return c.json({ success: false, error: error?.message || 'Server error' }, 500)
+  }
+})
+
+/** Raw label spellings stored for one side that normalize to `key`. */
+async function getSourceReportVariants(db: any, tenantId: number, key: string, type: 'ads' | 'customers'): Promise<string[]> {
+  const labelSql = type === 'ads' ? SOURCE_REPORT_ADS_LABEL_SQL : SOURCE_REPORT_CUSTOMER_LABEL_SQL
+  const table = type === 'ads' ? 'company_contact_followups f' : 'customers cu'
+  const alias = type === 'ads' ? 'f' : 'cu'
+  const res = await db.prepare(`
+    SELECT DISTINCT ${labelSql} AS label FROM ${table} WHERE ${alias}.tenant_id = ?
+  `).bind(tenantId).all()
+  return ((res.results || []) as any[])
+    .map((r) => String(r.label ?? ''))
+    .filter((l) => normalizeSourceKey(l) === key)
+    .slice(0, 80)
+}
+
+app.get('/api/source-report/source', async (c) => {
+  try {
+    const ctx = await resolveSourceReportTenant(c)
+    if ('error' in ctx) return ctx.error
+    const { tenantId } = ctx
+    const key = normalizeSourceKey(c.req.query('key'))
+    if (!key) return c.json({ success: false, error: 'key مطلوب' }, 400)
+    const counts: Record<string, number> = { ads: 0, customers: 0 }
+    const variantCounts = new Map<string, number>()
+    for (const type of ['ads', 'customers'] as const) {
+      const variants = await getSourceReportVariants(c.env.DB, tenantId, key, type)
+      if (!variants.length) continue
+      const labelSql = type === 'ads' ? SOURCE_REPORT_ADS_LABEL_SQL : SOURCE_REPORT_CUSTOMER_LABEL_SQL
+      const table = type === 'ads' ? 'company_contact_followups f' : 'customers cu'
+      const alias = type === 'ads' ? 'f' : 'cu'
+      const res = await c.env.DB.prepare(`
+        SELECT ${labelSql} AS label, COUNT(*) AS n FROM ${table}
+        WHERE ${alias}.tenant_id = ? AND ${labelSql} IN (${variants.map(() => '?').join(', ')})
+        GROUP BY 1
+      `).bind(tenantId, ...variants).all<{ label: string; n: number }>()
+      for (const r of (res.results || []) as any[]) {
+        const n = Number(r.n) || 0
+        counts[type] += n
+        variantCounts.set(String(r.label), (variantCounts.get(String(r.label)) || 0) + n)
+      }
+    }
+    const variants = [...variantCounts.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v)
+    if (!variants.length) return c.json({ success: false, error: 'المصدر غير موجود' }, 404)
+    return c.json({
+      success: true,
+      source: { key, label: variants[0].replace(/\s+/g, ' ').trim(), variants, ads: counts.ads, customers: counts.customers },
+    })
+  } catch (error: any) {
+    return c.json({ success: false, error: error?.message || 'Server error' }, 500)
+  }
+})
+
+app.get('/api/source-report/items', async (c) => {
+  try {
+    const ctx = await resolveSourceReportTenant(c)
+    if ('error' in ctx) return ctx.error
+    const { tenantId, from, to } = ctx
+    const key = normalizeSourceKey(c.req.query('key'))
+    const type = String(c.req.query('type') ?? '') === 'customers' ? 'customers' : 'ads'
+    const offset = Math.max(0, parseInt(String(c.req.query('offset') ?? '0'), 10) || 0)
+    const limit = Math.min(200, Math.max(1, parseInt(String(c.req.query('limit') ?? '50'), 10) || 50))
+    if (!key) return c.json({ success: false, error: 'key مطلوب' }, 400)
+
+    const labelSql = type === 'ads' ? SOURCE_REPORT_ADS_LABEL_SQL : SOURCE_REPORT_CUSTOMER_LABEL_SQL
+    const alias = type === 'ads' ? 'f' : 'cu'
+    const table = type === 'ads' ? 'company_contact_followups f' : 'customers cu'
+    // Extra filters (search, archived status, enrolled) are folded into the date clause: same position, same bind order.
+    let dateClause = `${from ? ` AND date(${alias}.created_at) >= ?` : ''}${to ? ` AND date(${alias}.created_at) <= ?` : ''}`
+    const dateParams = [from, to].filter(Boolean) as string[]
+    const nameCol = type === 'ads' ? 'f.customer_name' : 'cu.full_name'
+    const phoneCol = type === 'ads' ? 'f.customer_phone' : 'cu.phone'
+    const q = String(c.req.query('q') ?? '').trim().slice(0, 100)
+    if (q) {
+      const phoneDigits = q.replace(/\D/g, '').replace(/^0+/, '')
+      if (phoneDigits.length >= 3) {
+        dateClause += ` AND (${nameCol} LIKE ? OR ${phoneCol} LIKE ?)`
+        dateParams.push(`%${q}%`, `%${phoneDigits}%`)
+      } else {
+        dateClause += ` AND ${nameCol} LIKE ?`
+        dateParams.push(`%${q}%`)
+      }
+    }
+    const status = String(c.req.query('status') ?? '')
+    if (status === 'active') dateClause += ` AND COALESCE(${alias}.is_archived, 0) = 0`
+    else if (status === 'archived') dateClause += ` AND COALESCE(${alias}.is_archived, 0) = 1`
+    const enrolledFilter = String(c.req.query('enrolled') ?? '')
+    if (type === 'ads' && (enrolledFilter === 'yes' || enrolledFilter === 'no')) {
+      dateClause += ` AND ${enrolledFilter === 'no' ? 'NOT ' : ''}EXISTS (SELECT 1 FROM customers x WHERE x.tenant_id = f.tenant_id AND x.phone = f.customer_phone)`
+    }
+
+    const variants = await getSourceReportVariants(c.env.DB, tenantId, key, type)
+    if (variants.length === 0) return c.json({ success: true, items: [], total: 0 })
+    const placeholders = variants.map(() => '?').join(', ')
+
+    const total = await c.env.DB.prepare(`
+      SELECT COUNT(*) AS n FROM ${table}
+      WHERE ${alias}.tenant_id = ? AND ${labelSql} IN (${placeholders})${dateClause}
+    `).bind(tenantId, ...variants, ...dateParams).first<{ n: number }>()
+
+    const itemsRes = type === 'ads'
+      ? await c.env.DB.prepare(`
+          SELECT f.id, f.customer_name AS name, f.customer_phone AS phone, f.created_at,
+                 COALESCE(f.is_archived, 0) AS is_archived,
+                 CASE WHEN EXISTS (
+                   SELECT 1 FROM customers x WHERE x.tenant_id = f.tenant_id AND x.phone = f.customer_phone
+                 ) THEN 1 ELSE 0 END AS enrolled
+          FROM company_contact_followups f
+          WHERE f.tenant_id = ? AND ${labelSql} IN (${placeholders})${dateClause}
+          ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?
+        `).bind(tenantId, ...variants, ...dateParams, limit, offset).all()
+      : await c.env.DB.prepare(`
+          SELECT cu.id, cu.full_name AS name, cu.phone, cu.created_at,
+                 COALESCE(cu.is_archived, 0) AS is_archived
+          FROM customers cu
+          WHERE cu.tenant_id = ? AND ${labelSql} IN (${placeholders})${dateClause}
+          ORDER BY cu.created_at DESC, cu.id DESC LIMIT ? OFFSET ?
+        `).bind(tenantId, ...variants, ...dateParams, limit, offset).all()
+
+    return c.json({ success: true, items: itemsRes.results || [], total: Number(total?.n || 0) })
+  } catch (error: any) {
+    return c.json({ success: false, error: error?.message || 'Server error' }, 500)
+  }
+})
+
+app.get('/admin/source-report', (c) => {
+  const qs = new URL(c.req.url).search
+  return c.redirect(`/admin/reports/sources${qs}`)
+})
+
+app.get('/admin/reports/sources/view', async (c) => {
+  const userInfo = await getUserInfo(c)
+  if (!userInfo.userId) return c.redirect('/login')
+  if (userInfo.roleId !== 1 && userInfo.roleId !== 2) return c.redirect('/admin/panel')
+  return c.html(renderSourceDetailPage({
+    tenantId: userInfo.roleId === 1 ? String(c.req.query('tenant_id') ?? '').trim() : String(userInfo.tenantId ?? ''),
+    sourceKey: normalizeSourceKey(c.req.query('key')),
+  }))
+})
+
+app.get('/admin/reports/sources', async (c) => {
+  const userInfo = await getUserInfo(c)
+  if (!userInfo.userId) return c.redirect('/login')
+  if (userInfo.roleId !== 1 && userInfo.roleId !== 2) return c.redirect('/admin/panel')
+  return c.html(renderSourceReportPage({
+    tenantId: userInfo.roleId === 1 ? String(c.req.query('tenant_id') ?? '').trim() : String(userInfo.tenantId ?? ''),
+    isSuper: userInfo.roleId === 1,
+  }))
 })
 
 app.get('/admin/link-stats', async (c) => {
@@ -46186,6 +47358,66 @@ app.get('/admin/follow-ups/archived', async (c) => {
   `)
 })
 
+app.get('/admin/follow-ups/:id/edit', async (c) => {
+  const userInfo = await getUserInfo(c)
+  if (!userInfo.userId) return c.redirect('/login')
+  if (!canAccessMarketingModule(userInfo.roleId)) {
+    return c.html('<html dir="rtl"><body style="font-family:sans-serif;padding:2rem;text-align:center">غير مصرح</body></html>', 403)
+  }
+  const followupId = parseInt(c.req.param('id'), 10)
+  const row = Number.isFinite(followupId) && followupId > 0
+    ? await c.env.DB.prepare(
+        `SELECT id, tenant_id, customer_name, customer_phone, affiliate_label, custom_fields_data
+         FROM company_contact_followups WHERE id = ? LIMIT 1`
+      ).bind(followupId).first<{ id: number; tenant_id: number; customer_name: string | null; customer_phone: string | null; affiliate_label: string | null; custom_fields_data: string | null }>()
+    : null
+  if (!row || (userInfo.roleId !== 1 && row.tenant_id !== userInfo.tenantId)) {
+    return c.html('<html dir="rtl"><body style="font-family:sans-serif;padding:2rem;text-align:center">المتابعة غير موجودة</body></html>', 404)
+  }
+  let cfd: any = {}
+  try { cfd = row.custom_fields_data ? JSON.parse(row.custom_fields_data) : {} } catch { cfd = {} }
+  const phone = String(row.customer_phone ?? '')
+  return c.html(
+    renderFollowupAddPage({
+      backHref: '/admin/follow-ups',
+      tenantId: String(row.tenant_id),
+      productTypes: CUSTOMER_PRODUCT_TYPE_OPTIONS,
+      propertyTypes: CUSTOMER_PROPERTY_TYPE_OPTIONS,
+      extraFields: FOLLOWUP_EXTRA_FIELDS,
+      obligationFields: FOLLOWUP_OBLIGATION_FIELDS,
+      edit: {
+        id: row.id,
+        name: row.customer_name === 'غير مسمى' ? '' : String(row.customer_name ?? ''),
+        phone: phone.startsWith('966') ? phone.slice(3) : phone,
+        sourceLabel: String(row.affiliate_label ?? ''),
+        prefill: cfd?.customer_prefill && typeof cfd.customer_prefill === 'object' ? cfd.customer_prefill : {},
+        extra: sanitizeFollowupExtraFields(cfd?.extra_fields),
+        obligations: sanitizeFollowupObligations(cfd?.obligations),
+      },
+    })
+  )
+})
+
+app.get('/admin/follow-ups/add', async (c) => {
+  const userInfo = await getUserInfo(c)
+  if (!userInfo.userId) return c.redirect('/login')
+  if (!canUseFollowupAddForm(userInfo.roleId)) {
+    return c.html('<html dir="rtl"><body style="font-family:sans-serif;padding:2rem;text-align:center">غير مصرح</body></html>', 403)
+  }
+  const isClerk = isAdsClerkRole(userInfo.roleId)
+  return c.html(
+    renderFollowupAddPage({
+      backHref: isClerk ? '/admin/follow-ups/add' : '/admin/follow-ups',
+      hideBackLink: isClerk,
+      tenantId: String(c.req.query('tenant_id') ?? '').trim(),
+      productTypes: CUSTOMER_PRODUCT_TYPE_OPTIONS,
+      propertyTypes: CUSTOMER_PROPERTY_TYPE_OPTIONS,
+      extraFields: FOLLOWUP_EXTRA_FIELDS,
+      obligationFields: FOLLOWUP_OBLIGATION_FIELDS,
+    })
+  )
+})
+
 app.get('/admin/follow-ups/import', async (c) => {
   const userInfo = await getUserInfo(c)
   if (!userInfo.userId) return c.redirect('/login')
@@ -46512,6 +47744,55 @@ app.get('/admin/follow-ups/import', async (c) => {
         'follow up date','followup date','due date','duedate',
         'موعد المهمة','موعد','تاريخ','الموعد','التاريخ','وقت',
       ]},
+      { key: 'email', labelAr: 'البريد الإلكتروني', required: false, synonyms: [
+        'email','e-mail','mail','email address','البريد','البريد الإلكتروني','الايميل','ايميل','إيميل',
+      ]},
+      { key: 'national_id', labelAr: 'الرقم الوطني', required: false, synonyms: [
+        'national id','nationalid','id number','identity','iqama','id','civil id',
+        'الرقم الوطني','رقم الهوية','الهوية','رقم الإقامة','السجل المدني',
+      ]},
+      { key: 'city', labelAr: 'المدينة', required: false, synonyms: [
+        'city','town','location','المدينة','مدينة','الموقع',
+      ]},
+      { key: 'employer_name', labelAr: 'جهة العمل', required: false, synonyms: [
+        'employer','employer name','company','company name','workplace','work place',
+        'جهة العمل','اسم جهة العمل','جهة','الشركة','مكان العمل',
+      ]},
+      { key: 'job_title', labelAr: 'المسمى الوظيفي', required: false, synonyms: [
+        'job','job title','position','occupation','المسمى الوظيفي','الوظيفة','المسمى','المهنة',
+      ]},
+      { key: 'basic_salary', labelAr: 'الراتب الأساسي', required: false, synonyms: [
+        'basic salary','base salary','basic','الراتب الأساسي','أساسي',
+      ]},
+      { key: 'monthly_salary', labelAr: 'الراتب الشهري', required: false, synonyms: [
+        'salary','monthly salary','income','total salary','الراتب','الراتب الشهري','راتب','الدخل',
+      ]},
+      { key: 'property_owner', labelAr: 'مالك العقار', required: false, synonyms: [
+        'property owner','owner','مالك العقار','رقم مالك العقار','المالك',
+      ]},
+      { key: 'real_estate_office', labelAr: 'المكتب العقاري', required: false, synonyms: [
+        'real estate office','office','agency','المكتب العقاري','رقم المكتب العقاري','مكتب عقاري',
+      ]},
+      // Dropdown fields: values that don't match a form option are ignored by the server.
+      { key: 'job_type', labelAr: 'نوع الوظيفة', required: false, synonyms: [
+        'job type','employment type','work type','نوع الوظيفة','نوع العمل','قطاع العمل',
+      ]},
+      { key: 'product_type', labelAr: 'نوع المنتج', required: false, synonyms: [
+        'product type','product','financing type','نوع المنتج','نوع منتج التمويل','نوع التمويل','المنتج',
+      ]},
+      { key: 'property_type', labelAr: 'نوع العقار', required: false, synonyms: [
+        'property type','property','real estate type','نوع العقار','العقار',
+      ]},
+      { key: 'salary_bank', labelAr: 'بنك الراتب', required: false, synonyms: [
+        'salary bank','bank','bank name','بنك الراتب','البنك','اسم البنك',
+      ]},
+    ]
+
+    // Optional columns that are saved with the follow-up and prefill the customer form.
+    var FOLLOWUP_IMPORT_EXTRA_KEYS = [
+      'email','national_id','city','employer_name','job_title',
+      'basic_salary','monthly_salary','property_owner','real_estate_office',
+      'job_type','product_type','property_type','salary_bank'
     ]
 
     function levenshtein(a, b) {
@@ -46623,7 +47904,13 @@ app.get('/admin/follow-ups/import', async (c) => {
         var task_title = titleCol >= 0 ? normalizeCsvCell(row[titleCol]) : ''
         var priority = prioCol >= 0 ? normalizeCsvCell(row[prioCol]) : ''
         var sched = resolveImportSchedule(schedCol >= 0 ? row[schedCol] : '')
-        out.push(Object.assign({ name: name, phone: phone, task_title: task_title, priority: priority }, sched))
+        var extras = {}
+        FOLLOWUP_IMPORT_EXTRA_KEYS.forEach(function(k) {
+          var col = colForKey(k)
+          var v = col >= 0 ? normalizeCsvCell(row[col]) : ''
+          if (v) extras[k] = v
+        })
+        out.push(Object.assign({ name: name, phone: phone, task_title: task_title, priority: priority }, extras, sched))
       }
       return out
     }
@@ -46687,14 +47974,6 @@ app.get('/admin/follow-ups/import', async (c) => {
           '<td class="px-3 py-2 border-b border-l border-gray-200 bg-orange-50 text-xs font-bold text-orange-700 whitespace-nowrap sticky right-0">ربط الحقل</td>' +
           dropCells +
         '</tr>' +
-        (sampleCount ? (
-          '<tr>' +
-            '<td class="px-3 py-1.5 border-b border-l border-gray-200 bg-gray-100 text-xs font-bold text-gray-500 whitespace-nowrap sticky right-0">#</td>' +
-            rawHeaders.map(function() {
-              return '<td class="px-3 py-1 border-b border-l border-gray-200 bg-gray-100 text-xs text-gray-500">عينة</td>'
-            }).join('') +
-          '</tr>'
-        ) : '') +
         sampleRowsHtml
 
       // Set dropdown values from columnMapping
@@ -46756,9 +48035,13 @@ app.get('/admin/follow-ups/import', async (c) => {
         return
       }
       parsedRows = out.map(function(row) {
-        return { name: row.name, phone: row.phone, task_title: row.task_title, priority: row.priority, scheduled_at: row.scheduled_at }
+        var base = { name: row.name, phone: row.phone, task_title: row.task_title, priority: row.priority, scheduled_at: row.scheduled_at }
+        FOLLOWUP_IMPORT_EXTRA_KEYS.forEach(function(k) { if (row[k]) base[k] = row[k] })
+        return base
       })
       previewRows = out
+      var suspectPhones = out.filter(function(r) { return /[^\\d\\s+()-]/.test(r.phone) || /0{6}$/.test(r.phone) })
+      console.log('[followups-import] preview phones', out.slice(0, 5).map(function(r) { return r.phone }), 'suspicious:', suspectPhones.length, suspectPhones.slice(0, 10))
       precheckState = null
       document.getElementById('mappingSection').classList.add('hidden')
       renderPreview(out)
@@ -46919,6 +48202,7 @@ app.get('/admin/follow-ups/import', async (c) => {
         rawHeaders = keptCols.map(function(i) { return allHeaders[i] })
         rawSheetRows = rows.slice(1).map(function(row) { return keptCols.map(function(i) { return row[i] == null ? '' : row[i] }) })
         columnMapping = suggestColumnMapping(rawHeaders, rawSheetRows.slice(0, 20))
+        console.log('[followups-import] parsed file', file.name, 'rows:', rawSheetRows.length, 'headers:', rawHeaders, 'first rows:', rawSheetRows.slice(0, 5))
 
         document.getElementById('fileName').textContent = file.name
         document.getElementById('fileSize').textContent = (file.size > 1024*1024 ? (file.size/1048576).toFixed(2)+' MB' : (file.size/1024).toFixed(2)+' KB')
@@ -47428,6 +48712,7 @@ app.get('/admin/follow-ups/import', async (c) => {
           auto_assign: mode !== 'none',
         }
         if (tenantId) body.tenant_id = tenantId
+        console.log('[followups-import] submitting', rowsToSend.length, 'rows; first phones:', rowsToSend.slice(0, 5).map(function(r) { return r.phone }))
         const resp = await fetch('/api/follow-ups/import-csv', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify(body) })
         const data = await resp.json().catch(() => ({}))
         if (!resp.ok || !data.success) {
@@ -47473,7 +48758,7 @@ app.get('/admin/follow-ups', async (c) => {
     try {
       const labelsRes = await c.env.DB.prepare(
         `SELECT DISTINCT affiliate_label FROM company_contact_followups
-         WHERE tenant_id = ? AND source_slug = 'csv' AND affiliate_label IS NOT NULL AND TRIM(affiliate_label) != ''
+         WHERE tenant_id = ? AND source_slug IN ('csv', 'manual') AND affiliate_label IS NOT NULL AND TRIM(affiliate_label) != ''
          ORDER BY affiliate_label ASC LIMIT 100`
       ).bind(userInfo.tenantId).all<{ affiliate_label: string }>()
       followupImportLabels = ((labelsRes.results || []) as any[])
@@ -47541,6 +48826,9 @@ app.get('/admin/follow-ups', async (c) => {
               <a href="/admin/contact-affiliates" class="inline-flex items-center gap-2 bg-white/15 hover:bg-white/25 text-white px-4 py-2 rounded-xl text-sm font-medium border border-white/20">
                 <i class="fas fa-funnel-dollar"></i>روابط الأفلييت
               </a>
+              <a href="/admin/follow-ups/add" class="inline-flex items-center gap-2 bg-white/15 hover:bg-white/25 text-white px-4 py-2 rounded-xl text-sm font-medium border border-white/20">
+                <i class="fas fa-plus"></i>إضافة متابعة
+              </a>
               <a href="/admin/follow-ups/import" class="inline-flex items-center gap-2 bg-white/15 hover:bg-white/25 text-white px-4 py-2 rounded-xl text-sm font-medium border border-white/20">
                 <i class="fas fa-file-import"></i>استيراد
               </a>
@@ -47581,7 +48869,7 @@ app.get('/admin/follow-ups', async (c) => {
                   <option value="" disabled>──────────────────</option>
                   <option value="company">رابط الشركة</option>
                   <option value="affiliate">روابط الأفلييت</option>
-                  <option value="imports">استيراد</option>
+                  <option value="imports">استيراد / يدوي</option>
                 </select>
                 <i class="fas fa-chevron-down absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none text-xs"></i>
               </div>
@@ -48434,6 +49722,8 @@ app.get('/admin/follow-ups', async (c) => {
           return '/' + s;
         }
 
+        ${FOLLOWUP_DETAILS_CLIENT_SCRIPT}
+
         async function loadFollowUps() {
           const cards = document.getElementById('cards');
           cards.innerHTML = '<div class="text-gray-500">جاري التحميل...</div>';
@@ -48953,6 +50243,9 @@ app.get('/admin/follow-ups', async (c) => {
                   <button type="button" onclick="openTasksModal(\${fid})" class="actions-dropdown-item" style="color:#4338ca;">
                     <i class="fas fa-tasks"></i> المهام
                   </button>
+                  <a href="/admin/follow-ups/\${fid}/edit" class="actions-dropdown-item" style="color:#0369a1;">
+                    <i class="fas fa-pen"></i> تعديل
+                  </a>
                   <div class="actions-dropdown-divider"></div>
                   \${archiveAction}
                 </div>
@@ -49191,6 +50484,9 @@ app.get('/admin/follow-ups', async (c) => {
                         </div>
                         <div class="flex items-center gap-1.5 flex-shrink-0">
                           <span class="text-xs text-gray-500 whitespace-nowrap">\${formatDate(row.created_at)}</span>
+                          <a href="/admin/follow-ups/\${Number(row.id)}/edit" class="flex items-center gap-1 text-sky-600 hover:text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 hover:border-sky-300 transition-colors px-1.5 py-0.5 rounded text-xs font-medium" title="تعديل">
+                            <i class="fas fa-pen"></i>
+                          </a>
                           \${archiveBtn}
                         </div>
                       </div>
@@ -49198,6 +50494,7 @@ app.get('/admin/follow-ups', async (c) => {
                         <p class="text-sm text-gray-700 flex items-center gap-2 flex-wrap"><span><i class="fas fa-phone ml-2 text-emerald-600"></i>\${escapeHtml(displayPhone(row.customer_phone))}</span>\${whatsappBtnHtml(row.customer_phone, row.customer_name)}</p>
                         <p class="text-sm text-gray-700"><i class="fas fa-link ml-2 text-blue-600"></i>المسار: \${escapeHtml(followupPublicPath(row))}</p>
                         <div class="mt-3 p-3 bg-gray-50 rounded-lg text-gray-800 whitespace-pre-wrap break-words">\${escapeHtml(row.customer_message || '-')}</div>
+                        \${followupDetailsHtml(row)}
                         <div id="card-tasks-\${Number(row.id)}" class="min-h-6">
                           <div class="text-xs text-gray-400 mt-1">جاري تحميل المهام...</div>
                         </div>

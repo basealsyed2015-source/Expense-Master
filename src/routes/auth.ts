@@ -1,5 +1,7 @@
+import { issueSession, readAuthTokenFromCookieHeader, tokenDigest } from '../shared/auth-user.ts'
 import { Hono } from 'hono'
-import { normalizeRoleId } from '../notification-access.ts'
+import { isAdsClerkRole, normalizeRoleId } from '../notification-access.ts'
+import { isAccountantRole } from '../accounting-access.ts'
 import { sendPasswordResetCodeEmail, sendIpOtpEmail, sendDeviceOtpEmail } from '../resend-email.ts'
 import { getRoleDisplayName } from '../shared/role-display.ts'
 import { clientIp, clientCity, parseCookie, isIpAllowed } from '../shared/login-ip.ts'
@@ -9,37 +11,11 @@ export const authRoutes = new Hono<AppEnv>()
 
 authRoutes.post('/api/auth/login', async (c) => {
   try {
-    console.log('🔐 [LOGIN] Starting login process...')
-    console.log('🔐 [LOGIN] Request URL:', c.req.url)
-    console.log('🔐 [LOGIN] Request method:', c.req.method)
-
-    // Check if DB binding is available
-    if (!c.env.DB) {
-      console.error('❌ [LOGIN] DB binding is not available')
-      console.error('❌ [LOGIN] c.env:', JSON.stringify(Object.keys(c.env || {})))
-      return c.json({
-        success: false,
-        error: 'Database connection not available. Please check bindings configuration.',
-        debug: { env_keys: Object.keys(c.env || {}) }
-      }, 500)
-    }
-
-    console.log('🔐 [LOGIN] DB binding available, parsing request body...')
+    if (!c.env?.DB) return c.json({ success: false, error: 'Database not available' }, 500)
     const { username, password } = await c.req.json()
 
-    console.log(`🔐 [LOGIN] Login attempt: ${username}`)
-    console.log(`🔍 [LOGIN] DB binding check: ${!!c.env.DB}`)
-
-    if (!c.env?.DB) {
-      console.error('❌ DB binding check failed in login query')
-      return c.json({
-        success: false,
-        error: 'Database connection not available. Please check bindings configuration.'
-      }, 500)
-    }
-
     const user = await c.env.DB.prepare(`
-      SELECT u.id, u.username, u.password, u.full_name, u.email, u.phone,
+      SELECT u.id, u.username, u.full_name, u.email, u.phone,
              u.role_id, u.subscription_id, u.is_active,
              u.tenant_id, u.assigned_bank_id,
              r.role_name, r.description as role_description,
@@ -55,11 +31,9 @@ authRoutes.post('/api/auth/login', async (c) => {
     `).bind(username, password).first()
 
     if (!user) {
-      console.log(`❌ Login failed: Invalid credentials for ${username}`)
       return c.json({ success: false, error: 'اسم المستخدم أو كلمة المرور غير صحيحة' }, 401)
     }
 
-    console.log(`✅ [LOGIN] User found: ${user.full_name} (Role ID: ${user.role_id})`)
 
     // --- Security checks (role 1 bypasses all) ---
     const normalizedRole = normalizeRoleId(user.role_id)
@@ -103,7 +77,7 @@ authRoutes.post('/api/auth/login', async (c) => {
 
         if (!deviceKnown) {
           if (contactEmail && apiKey) {
-            const code = Math.floor(100000 + Math.random() * 900000).toString()
+            const code = (100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000).toString()
             const inserted = await c.env.DB.prepare(`
               INSERT INTO tenant_login_otps (user_id, code, ip, otp_type, expires_at)
               VALUES (?, ?, ?, 'device', datetime('now', '+10 minutes'))
@@ -137,7 +111,7 @@ authRoutes.post('/api/auth/login', async (c) => {
         const allowed = await isIpAllowed(ip, tenantId, userId, c.env.DB)
         if (!allowed) {
           if (contactEmail && apiKey) {
-            const code = Math.floor(100000 + Math.random() * 900000).toString()
+            const code = (100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000).toString()
             const inserted = await c.env.DB.prepare(`
               INSERT INTO tenant_login_otps (user_id, code, ip, otp_type, expires_at)
               VALUES (?, ?, ?, 'ip', datetime('now', '+10 minutes'))
@@ -170,56 +144,21 @@ authRoutes.post('/api/auth/login', async (c) => {
       await maybeLogGeo(1)
     }
 
-    // --- Complete login ---
-    if (!c.env?.DB) {
-      console.error('❌ [LOGIN] DB binding lost after security checks')
-    } else {
-      const loginTimestamp = new Date().toISOString()
-      await c.env.DB.prepare('UPDATE users SET last_login = ? WHERE id = ?')
-        .bind(loginTimestamp, userId).run()
-    }
-
-    let tenantForAuthToken: number | null =
-      user.tenant_id != null ? Number(user.tenant_id as number) : null
-    const loginNormalizedRoleId = normalizeRoleId(user.role_id)
-    const loginAssignedBankId = (user as { assigned_bank_id?: number | null }).assigned_bank_id
-    const loginBankIdNum =
-      loginAssignedBankId != null && !Number.isNaN(Number(loginAssignedBankId))
-        ? Number(loginAssignedBankId)
-        : null
-    if (
-      tenantForAuthToken == null &&
-      (loginNormalizedRoleId === 5 || loginNormalizedRoleId === 6) &&
-      loginBankIdNum != null &&
-      c.env.DB
-    ) {
-      try {
-        const br = await c.env.DB.prepare('SELECT tenant_id FROM banks WHERE id = ? LIMIT 1')
-          .bind(loginBankIdNum)
-          .first<{ tenant_id: number | null }>()
-        if (br?.tenant_id != null && !Number.isNaN(Number(br.tenant_id))) {
-          tenantForAuthToken = Number(br.tenant_id)
-        }
-      } catch (_) {
-        /* keep null */
-      }
-    }
-
-    const tokenData = `${userId}:${tenantForAuthToken ?? 'null'}:${user.role_id}:${Date.now()}`
-    const token = btoa(tokenData)
+    const token = await issueSession(c.env.DB, userId)
     const cookieMaxAge = 7 * 24 * 60 * 60
 
     const response = c.json({
       success: true,
       token,
-      redirect: '/admin/panel',
+      redirect: isAdsClerkRole(user.role_id) ? '/admin/follow-ups/add' : '/admin/panel',
       user: {
         id: user.id,
         username: user.username,
         full_name: user.full_name,
         email: user.email,
         phone: user.phone,
-        role_id: user.role_id,
+        // The browser gates screens by role_id; accountants get the company-admin screens.
+        role_id: isAccountantRole(user.role_id) ? 2 : user.role_id,
         role_name: getRoleDisplayName(user.role_id, user.role_name),
         role_description: user.role_description,
         company_name: user.subscription_company_name || user.tenant_name,
@@ -236,34 +175,8 @@ authRoutes.post('/api/auth/login', async (c) => {
     )
     return response
   } catch (error: any) {
-    const errorDump = {
-      message: error?.message || 'Unknown error',
-      name: error?.name || 'Error',
-      stack: error?.stack || 'No stack trace',
-      error: error ? {
-        message: error.message,
-        name: error.name,
-        stack: error.stack,
-        cause: error.cause,
-        toString: error.toString(),
-        ...Object.getOwnPropertyNames(error).reduce((acc, key) => {
-          try { acc[key] = String(error[key]) } catch { acc[key] = '[Cannot serialize]' }
-          return acc
-        }, {} as any),
-      } : null,
-      DB_available: !!c.env?.DB,
-      env_keys: Object.keys(c.env || {}),
-      env_DB_type: typeof c.env?.DB,
-      request_url: c.req.url,
-      request_method: c.req.method,
-      request_headers: Object.fromEntries(c.req.raw.headers.entries()),
-      error_stringified: (() => {
-        try { return JSON.stringify(error, Object.getOwnPropertyNames(error), 2) }
-        catch (e) { return `Failed to stringify: ${e}` }
-      })(),
-    }
-    console.error('❌ [LOGIN] FULL ERROR DUMP:', errorDump)
-    return c.json({ success: false, error: 'حدث خطأ في تسجيل الدخول', dd: errorDump }, 500)
+    console.error('Login failed', error?.name)
+    return c.json({ success: false, error: 'حدث خطأ في تسجيل الدخول' }, 500)
   }
 })
 
@@ -342,40 +255,23 @@ authRoutes.post('/api/auth/verify-otp', async (c) => {
         .bind(userId, newDeviceToken).run()
     }
 
-    // Complete login: update last_login, build token, set cookies
-    const loginTimestamp = new Date().toISOString()
-    await c.env.DB.prepare('UPDATE users SET last_login = ? WHERE id = ?')
-      .bind(loginTimestamp, userId).run()
-
-    const normalizedRole = normalizeRoleId(user.role_id)
-    let tenantForAuthToken: number | null = user.tenant_id != null ? Number(user.tenant_id) : null
-    const assignedBankId = (user as { assigned_bank_id?: number | null }).assigned_bank_id
-    const bankIdNum =
-      assignedBankId != null && !Number.isNaN(Number(assignedBankId)) ? Number(assignedBankId) : null
-    if (tenantForAuthToken == null && (normalizedRole === 5 || normalizedRole === 6) && bankIdNum != null) {
-      try {
-        const br = await c.env.DB.prepare('SELECT tenant_id FROM banks WHERE id = ? LIMIT 1')
-          .bind(bankIdNum).first<{ tenant_id: number | null }>()
-        if (br?.tenant_id != null) tenantForAuthToken = Number(br.tenant_id)
-      } catch (_) { /* keep null */ }
-    }
-
-    const tokenData = `${userId}:${tenantForAuthToken ?? 'null'}:${user.role_id}:${Date.now()}`
-    const token = btoa(tokenData)
+    const assignedBankId = user.assigned_bank_id
+    const token = await issueSession(c.env.DB, userId)
     const authMaxAge = 7 * 24 * 60 * 60
     const deviceMaxAge = 365 * 24 * 60 * 60
 
     const response = c.json({
       success: true,
       token,
-      redirect: '/admin/panel',
+      redirect: isAdsClerkRole(user.role_id) ? '/admin/follow-ups/add' : '/admin/panel',
       user: {
         id: user.id,
         username: user.username,
         full_name: user.full_name,
         email: user.email,
         phone: user.phone,
-        role_id: user.role_id,
+        // The browser gates screens by role_id; accountants get the company-admin screens.
+        role_id: isAccountantRole(user.role_id) ? 2 : user.role_id,
         role_name: getRoleDisplayName(user.role_id, user.role_name),
         role_description: user.role_description,
         company_name: user.subscription_company_name || user.tenant_name,
@@ -405,6 +301,11 @@ authRoutes.post('/api/auth/verify-otp', async (c) => {
 
 // Logout API (clears auth cookie)
 authRoutes.post('/api/auth/logout', async (c) => {
+  const tokens = [readAuthTokenFromCookieHeader(c.req.header('Cookie')),
+    c.req.header('Authorization')?.replace(/^Bearer\s+/i, '')]
+  for (const token of new Set(tokens)) {
+    if (token) await c.env.DB.prepare('DELETE FROM auth_sessions WHERE digest = ?').bind(await tokenDigest(token)).run()
+  }
   const expiredSecure = 'authToken=; Path=/; Max-Age=0; SameSite=Lax; Secure'
   const expiredInsecure = 'authToken=; Path=/; Max-Age=0; SameSite=Lax'
 
@@ -450,7 +351,7 @@ authRoutes.post('/api/auth/forgot-password', async (c) => {
       )
     }
 
-    const code = Math.floor(100000 + Math.random() * 900000).toString()
+    const code = (100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000).toString()
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000)
 
     const inserted = await c.env.DB.prepare(`
@@ -498,27 +399,24 @@ authRoutes.post('/api/auth/verify-reset-code', async (c) => {
       return c.json({ success: false, message: 'المستخدم غير موجود' }, 404)
     }
 
-    const verification = await c.env.DB.prepare(`
-      SELECT id, verification_code, expires_at, is_used
-      FROM password_change_notifications
-      WHERE user_id = ? AND is_used = 0
-      ORDER BY created_at DESC
-      LIMIT 1
-    `).bind(user.id).first()
-
-    if (!verification) {
-      return c.json({ success: false, message: 'لم يتم العثور على رمز التحقق' }, 404)
-    }
-
-    if (new Date(verification.expires_at as string) < new Date()) {
-      return c.json({ success: false, message: 'انتهت صلاحية رمز التحقق. الرجاء طلب رمز جديد.' }, 400)
-    }
-
-    if (verification.verification_code !== code) {
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code)) {
       return c.json({ success: false, message: 'رمز التحقق غير صحيح' }, 400)
     }
-
-    const token = Math.random().toString(36).substring(2) + Date.now().toString(36)
+    // Exchange the latest code exactly once. Failed guesses count against the same challenge.
+    const token = crypto.randomUUID()
+    const proof = 'reset:' + await tokenDigest(token)
+    const verification = await c.env.DB.prepare(`
+      UPDATE password_change_notifications
+      SET verification_code = CASE WHEN verification_code = ? THEN ? ELSE verification_code END,
+          attempts = attempts + 1
+      WHERE id = (SELECT MAX(id) FROM password_change_notifications WHERE user_id = ?)
+        AND is_used = 0 AND attempts < 5 AND length(verification_code) = 6
+        AND datetime(expires_at) > CURRENT_TIMESTAMP
+      RETURNING verification_code
+    `).bind(code, proof, user.id).first()
+    if (verification?.verification_code !== proof) {
+      return c.json({ success: false, message: 'رمز التحقق غير صحيح أو منتهي الصلاحية' }, 400)
+    }
 
     return c.json({ success: true, message: 'تم التحقق بنجاح', token })
   } catch (error: any) {
@@ -532,7 +430,10 @@ authRoutes.post('/api/auth/reset-password', async (c) => {
   try {
     const { email, token, newPassword } = await c.req.json()
 
-    if (!newPassword || newPassword.length < 8) {
+    if (typeof token !== 'string' || token.length !== 36) {
+      return c.json({ success: false, message: 'رمز غير صالح أو منتهي الصلاحية' }, 400)
+    }
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
       return c.json({ success: false, message: 'كلمة السر يجب أن تكون 8 أحرف على الأقل' }, 400)
     }
 
@@ -544,13 +445,16 @@ authRoutes.post('/api/auth/reset-password', async (c) => {
       return c.json({ success: false, message: 'المستخدم غير موجود' }, 404)
     }
 
-    await c.env.DB.prepare(`
-      UPDATE users SET password = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
-    `).bind(newPassword, user.id).run()
-
-    await c.env.DB.prepare(`
-      UPDATE password_change_notifications SET is_used = 1 WHERE user_id = ? AND is_used = 0
-    `).bind(user.id).run()
+    // The password update trigger revokes the session and consumes the proof atomically.
+    const changed = await c.env.DB.prepare(`
+      UPDATE users SET password = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND is_active = 1 AND EXISTS (
+        SELECT 1 FROM password_change_notifications
+        WHERE id = (SELECT MAX(id) FROM password_change_notifications WHERE user_id = users.id)
+          AND verification_code = ? AND is_used = 0 AND datetime(expires_at) > CURRENT_TIMESTAMP
+      ) RETURNING id
+    `).bind(newPassword, user.id, 'reset:' + await tokenDigest(token)).first()
+    if (!changed) return c.json({ success: false, message: 'رمز غير صالح أو منتهي الصلاحية' }, 400)
 
     return c.json({ success: true, message: 'تم تغيير كلمة السر بنجاح' })
   } catch (error: any) {

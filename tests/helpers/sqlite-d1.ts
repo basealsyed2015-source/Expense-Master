@@ -1,29 +1,38 @@
 import Database from 'better-sqlite3'
 
 type Stmt = {
+  sql: string
+  readonly args: unknown[]
   bind: (...args: unknown[]) => Stmt
   first: <T>() => Promise<T | null>
   all: <T>() => Promise<{ results: T[] }>
   run: () => Promise<{ meta: { changes: number; last_row_id: number } }>
 }
 
+function sqliteArgs(sql: string, args: unknown[]): unknown[] {
+  if (!/\?[1-9]\d*/.test(sql)) return args
+  return [Object.fromEntries(args.map((value, index) => [String(index + 1), value]))]
+}
+
 function makeStmt(db: Database.Database, sql: string): Stmt {
   let bound: unknown[] = []
   return {
+    sql,
+    get args() { return bound },
     bind(...args: unknown[]) {
       bound = args
       return this
     },
     async first<T>() {
-      const row = db.prepare(sql).get(...bound) as T | undefined
+      const row = db.prepare(sql).get(...sqliteArgs(sql, bound)) as T | undefined
       return row ?? null
     },
     async all<T>() {
-      const results = db.prepare(sql).all(...bound) as T[]
+      const results = db.prepare(sql).all(...sqliteArgs(sql, bound)) as T[]
       return { results }
     },
     async run() {
-      const info = db.prepare(sql).run(...bound)
+      const info = db.prepare(sql).run(...sqliteArgs(sql, bound))
       return { meta: { changes: info.changes, last_row_id: Number(info.lastInsertRowid) } }
     },
   }
@@ -34,14 +43,11 @@ export function createSqliteD1(db: Database.Database): D1Database {
     prepare(sql: string) {
       return makeStmt(db, sql)
     },
-    batch: async (statements: { sql: string; args?: unknown[] }[]) => {
-      const results = []
-      for (const s of statements) {
-        const info = db.prepare(s.sql).run(...(s.args || []))
-        results.push({ meta: { changes: info.changes, last_row_id: Number(info.lastInsertRowid) } })
-      }
-      return results
-    },
+    batch: async (statements: { sql: string; args?: unknown[] }[]) =>
+      db.transaction(() => statements.map(s => {
+        const info = db.prepare(s.sql).run(...sqliteArgs(s.sql, s.args || []))
+        return { meta: { changes: info.changes, last_row_id: Number(info.lastInsertRowid) } }
+      }))(),
     exec: async (sql: string) => {
       db.exec(sql)
     },

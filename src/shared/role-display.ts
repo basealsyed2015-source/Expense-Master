@@ -13,6 +13,8 @@ export function getRoleDisplayName(roleId: unknown, roleName: string | null | un
   if (normalizedRoleId === 4) return 'موظف'
   if (normalizedRoleId === 5) return 'موظف التمويل'
   if (normalizedRoleId === 6) return 'موظف مزدوج'
+  if (normalizedRoleId === 7) return 'موظف إعلانات'
+  if (normalizedRoleId === 8) return 'محاسب'
 
   // Legacy English keys from older seeds / custom role rows (when role_id is missing or non-standard)
   if (rn === 'supervisor') return 'مشرف المبيعات'

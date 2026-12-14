@@ -8,6 +8,8 @@ export type UserInfo = {
   roleId: number | null
   tokenRoleId: number | null
   assignedBankId: number | null
+  /** Stored role 8: company-admin permissions (roleId 2) plus the accounting module. */
+  isAccountant?: boolean
 }
 
 export const EMPTY_USER_INFO: UserInfo = {

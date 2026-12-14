@@ -2065,7 +2065,7 @@ export const fullAdminPanel = `<!DOCTYPE html>
                     const roleName = (user.role_name || '').trim();
                     const roleLabelFromId =
                         roleId === 1 ? 'مدير النظام' :
-                        roleId === 2 ? 'مدير الشركة' :
+                        roleId === 2 ? (user?.role_name === 'محاسب' ? 'محاسب' : 'مدير الشركة') :
                         roleId === 3 ? 'مشرف المبيعات' :
                         roleId === 4 ? 'موظف' :
                         roleId === 5 ? 'موظف التمويل' :
@@ -2223,6 +2223,7 @@ export const fullAdminPanel = `<!DOCTYPE html>
                         '/admin/follow-ups',
                         '/admin/contact-affiliates',
                         '/admin/link-stats',
+                        '/admin/reports/sources',
                         '/admin/payments',
                         '/admin/settings',
                         '/admin/hr',
@@ -2239,6 +2240,7 @@ export const fullAdminPanel = `<!DOCTYPE html>
                         '/admin/follow-ups',
                         '/admin/contact-affiliates',
                         '/admin/link-stats',
+                        '/admin/reports/sources',
                         '/admin/banks',
                         '/admin/rates',
                         '/admin/payments',

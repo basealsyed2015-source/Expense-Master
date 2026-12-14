@@ -10,6 +10,8 @@
  */
 import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { issueSession } from '../src/shared/auth-user.ts'
 import Database from 'better-sqlite3'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
@@ -51,6 +53,10 @@ function buildRatesTestDb(): Database.Database {
     CREATE TABLE tenants (
       id INTEGER PRIMARY KEY,
       company_name TEXT,
+      login_ip_restriction_enabled INTEGER DEFAULT 0,
+      login_device_restriction_enabled INTEGER DEFAULT 0,
+      home_city TEXT,
+      contact_email TEXT,
       slug TEXT
     );
     CREATE TABLE banks (
@@ -102,6 +108,7 @@ function buildRatesTestDb(): Database.Database {
     INSERT INTO users (id, username, password, full_name, email, role_id, subscription_id, tenant_id, is_active)
       VALUES (1, 'admin', 'pw', 'The Admin', 'admin@a.com', 1, NULL, 1, 1);
   `)
+  db.exec(readFileSync(new URL('../migrations/0164_auth_sessions.sql', import.meta.url), 'utf8'))
   return db
 }
 
@@ -269,6 +276,18 @@ describe('routes/auth.ts — integration', () => {
     assert.ok(body.token)
   })
 
+  async function verifyResetCode() {
+    db.exec(`INSERT INTO password_change_notifications (user_id, verification_code, expires_at)
+      VALUES (1, '123456', datetime('now', '+1 minute'))`)
+    const res = await authRoutes.request('/api/auth/verify-reset-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'admin@a.com', code: '123456' }),
+    }, env)
+    assert.equal(res.status, 200)
+    return (await res.json()).token
+  }
+
   it('POST /api/auth/reset-password rejects short passwords', async () => {
     const app = mountLikeIndex(authRoutes)
     const res = await app.request(
@@ -276,7 +295,7 @@ describe('routes/auth.ts — integration', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'admin@a.com', token: 'x', newPassword: 'short' }),
+        body: JSON.stringify({ email: 'admin@a.com', token: await verifyResetCode(), newPassword: 'short' }),
       },
       env,
     )
@@ -290,7 +309,7 @@ describe('routes/auth.ts — integration', () => {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: 'admin@a.com', token: 'x', newPassword: 'a-brand-new-secure-password' }),
+        body: JSON.stringify({ email: 'admin@a.com', token: await verifyResetCode(), newPassword: 'a-brand-new-secure-password' }),
       },
       env,
     )
@@ -344,7 +363,7 @@ describe('routes/rates.ts — integration', () => {
       '/api/rates',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await issueSession(env.DB, 1) },
         body: JSON.stringify({
           bank_id: 10,
           financing_type_id: 100,
@@ -374,7 +393,7 @@ describe('routes/rates.ts — integration', () => {
       '/api/rates/1',
       {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + await issueSession(env.DB, 1) },
         body: JSON.stringify({
           bank_id: 10,
           financing_type_id: 100,
@@ -397,7 +416,7 @@ describe('routes/rates.ts — integration', () => {
 
   it('DELETE /api/rates/:id (first-registered, tenant-scoped handler) fires and deletes', async () => {
     const app = mountLikeIndex(ratesRoutes)
-    const res = await app.request('/api/rates/1', { method: 'DELETE' }, env)
+    const res = await app.request('/api/rates/1', { method: 'DELETE', headers: { Authorization: 'Bearer ' + await issueSession(env.DB, 1) } }, env)
     assert.equal(res.status, 200)
     const rows = db.prepare('SELECT * FROM bank_financing_rates WHERE id = 1').all() as any[]
     assert.equal(rows.length, 0)

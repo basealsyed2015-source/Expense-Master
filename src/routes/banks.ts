@@ -1,3 +1,4 @@
+import { getUserInfo } from '../shared/auth-user.ts'
 import { Hono } from 'hono'
 import { findBankDuplicate, bankDuplicateMessage, mapBankDbError } from '../bank-tenant-uniqueness.ts'
 import { deleteBankAndDependents, deleteGlobalBanksAndDependents } from '../shared/bank-deletes.ts'
@@ -10,36 +11,7 @@ export const banksRoutes = new Hono<AppEnv>()
 // Get all banks (tenant-specific banks only by default)
 banksRoutes.get('/api/banks', async (c) => {
   try {
-    // Get tenant_id and role_id from query parameter or Authorization header
-    let tenantIdRaw = c.req.query('tenant_id');
-    let tenantId = tenantIdRaw ? parseInt(tenantIdRaw, 10) : null;
-    let roleId: number | null = null;
-
-    // Extract tenant_id and role_id from Authorization header if not in query
-    const authHeader = c.req.header('Authorization')
-    const cookieToken = c.req.header('Cookie')?.split('authToken=')[1]?.split(';')[0]
-    const token = authHeader?.replace('Bearer ', '') || cookieToken
-
-    if (token) {
-      try {
-        const decoded = atob(token)
-        const parts = decoded.split(':')
-        const tokenTenantId = parts[1] !== 'null' ? parseInt(parts[1]) : null
-        const tokenRoleId = parts[2] ? parseInt(parts[2]) : null
-
-        // Only use token tenant_id if not provided in query
-        if ((!tenantId || Number.isNaN(tenantId)) && tokenTenantId && !Number.isNaN(tokenTenantId)) {
-          tenantId = tokenTenantId
-        }
-
-        // Always extract role_id from token if available
-        if (tokenRoleId && !Number.isNaN(tokenRoleId)) {
-          roleId = tokenRoleId
-        }
-      } catch (e) {
-        // Token parsing failed, continue without tenant_id
-      }
-    }
+    const { tenantId, roleId } = await getUserInfo(c)
 
     // Default to false - only include global banks if explicitly requested
     const includeGlobal = c.req.query('include_global') === '1';
@@ -88,17 +60,10 @@ banksRoutes.post('/api/banks', async (c) => {
       return c.json({ success: false, error: 'اسم البنك مطلوب.' }, 400)
     }
 
-    // Get tenant_id from Authorization header if not provided
-    let finalTenantId: number | null = tenant_id ?? null
-    if (finalTenantId == null) {
-      const authHeader = c.req.header('Authorization')
-      const token = authHeader?.replace('Bearer ', '')
-      if (token) {
-        const decoded = atob(token)
-        const parts = decoded.split(':')
-        finalTenantId = parts[1] !== 'null' ? parseInt(parts[1], 10) : null
-      }
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const finalTenantId = session.roleId === 1 ? tenant_id ?? session.tenantId : session.tenantId
 
     const duplicate = await findBankDuplicate(c.env.DB, {
       tenantId: finalTenantId,
@@ -146,15 +111,10 @@ banksRoutes.put('/api/banks/:id', async (c) => {
       return c.json({ success: false, error: 'اسم البنك مطلوب.' }, 400)
     }
 
-    // Verify bank belongs to user's tenant
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id: number | null = null
-    if (token) {
-      const decoded = atob(token)
-      const parts = decoded.split(':')
-      tenant_id = parts[1] !== 'null' ? parseInt(parts[1], 10) : null
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
 
     const existing = await c.env.DB.prepare(
       'SELECT id, tenant_id FROM banks WHERE id = ?'
@@ -223,21 +183,11 @@ banksRoutes.delete('/api/banks/:id', async (c) => {
   try {
     const id = c.req.param('id')
 
-    // Get tenant_id and role_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let tenant_id = null
-    let role_id = null
-    if (token) {
-      try {
-        const decoded = atob(token)
-        const parts = decoded.split(':')
-        tenant_id = parts[1] !== 'null' ? parseInt(parts[1]) : null
-        role_id = parts[2] ? parseInt(parts[2]) : null
-      } catch (e) {
-        // Token parsing failed
-      }
-    }
+    const session = await getUserInfo(c)
+    if (!session.userId) return c.json({ success: false, error: 'Unauthorized' }, 401)
+    if (!session.tenantId && session.roleId !== 1) return c.json({ success: false, error: 'Forbidden' }, 403)
+    const tenant_id = session.tenantId
+    const role_id = session.roleId
 
     // Check if bank exists and get its tenant_id
     const bank = await c.env.DB.prepare('SELECT id, tenant_id FROM banks WHERE id = ?').bind(id).first()
@@ -269,19 +219,7 @@ banksRoutes.delete('/api/banks/:id', async (c) => {
 // Delete all global banks (super admin only)
 banksRoutes.delete('/api/banks/global/all', async (c) => {
   try {
-    // Get role_id from Authorization header
-    const authHeader = c.req.header('Authorization')
-    const token = authHeader?.replace('Bearer ', '')
-    let role_id = null
-    if (token) {
-      try {
-        const decoded = atob(token)
-        const parts = decoded.split(':')
-        role_id = parts[2] ? parseInt(parts[2]) : null
-      } catch (e) {
-        // Token parsing failed
-      }
-    }
+    const { roleId: role_id } = await getUserInfo(c)
 
     // Only super admin can delete all global banks
     if (role_id !== 1) {
